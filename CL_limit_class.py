@@ -2127,7 +2127,10 @@ class CLTightenCalculator:
 
         # 判斷是否只顯示 Sug (當 Ori 與 Sug 差距太大時)
         show_only_sug = False
-        if not np.isnan(suggest_ucl) and not np.isnan(suggest_lcl):
+        if (
+            not np.isnan(suggest_ucl) and not np.isnan(suggest_lcl)
+            and pd.notna(chart_info.get('UCL')) and pd.notna(chart_info.get('LCL'))
+        ):
             ori_range = abs(chart_info['UCL'] - chart_info['LCL'])
             sug_range = abs(suggest_ucl - suggest_lcl)
             # 如果 Ori 範圍是 Sug 範圍的 3 倍以上，只顯示 Sug
@@ -2152,8 +2155,10 @@ class CLTightenCalculator:
         
         # 只在差距不大時顯示 Ori UCL/LCL
         if not show_only_sug:
-            ax.axhline(y=chart_info['UCL'], color='red', linestyle='--', linewidth=2)
-            ax.axhline(y=chart_info['LCL'], color='red', linestyle='--', linewidth=2)
+            if pd.notna(chart_info.get('UCL')):
+                ax.axhline(y=chart_info['UCL'], color='red', linestyle='--', linewidth=2)
+            if pd.notna(chart_info.get('LCL')):
+                ax.axhline(y=chart_info['LCL'], color='red', linestyle='--', linewidth=2)
 
         if not np.isnan(suggest_ucl):
             ax.axhline(y=suggest_ucl, color='#555555', linestyle='-', linewidth=1.5)
@@ -2227,7 +2232,10 @@ class CLTightenCalculator:
                     all_lines.append(v)
         else:
             # 正常情況，包含所有線
-            all_lines.extend([chart_info['UCL'], chart_info['LCL']])
+            all_lines.extend([
+                value for value in (chart_info.get('UCL'), chart_info.get('LCL'))
+                if pd.notna(value)
+            ])
             for v in [suggest_ucl, suggest_lcl]:
                 if not np.isnan(v):
                     all_lines.append(v)

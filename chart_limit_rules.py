@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-import numpy as np
 import pandas as pd
 
 
@@ -33,29 +32,12 @@ def missing_required_control_limits(chart_info: Mapping[str, Any]) -> list[str]:
 def chart_limits_for_plot(chart_info: Any, values: Any) -> Any:
     """Fill only the non-applicable side used to frame one-sided plots.
 
-    Smaller charts use zero as their display LCL. Bigger charts derive a
-    display-only UCL above the observed data. These values must not be used as
-    supplied control limits in alarm calculations.
+    Smaller charts use zero as their display LCL. Bigger charts leave a
+    missing UCL hidden so the plot scale follows the observed data.
     """
     result = chart_info.copy()
     characteristic = normalized_characteristic(result.get("Characteristics"))
-    numeric_values = pd.to_numeric(pd.Series(values), errors="coerce").dropna().to_numpy(dtype=float)
-
     if characteristic == "Smaller" and pd.isna(result.get("LCL")):
         result["LCL"] = 0.0
-    elif characteristic == "Bigger" and pd.isna(result.get("UCL")) and len(numeric_values):
-        data_min = float(np.min(numeric_values))
-        data_max = float(np.max(numeric_values))
-        lcl = pd.to_numeric(pd.Series([result.get("LCL")]), errors="coerce").iloc[0]
-        distances = [data_max - data_min]
-        if pd.notna(lcl):
-            distances.append(data_max - float(lcl))
-        resolution = pd.to_numeric(pd.Series([result.get("Resolution")]), errors="coerce").iloc[0]
-        if pd.notna(resolution) and float(resolution) > 0:
-            distances.append(float(resolution) * 10.0)
-        distance = max([value for value in distances if np.isfinite(value)] or [1.0])
-        if distance <= 0:
-            distance = max(abs(data_max) * 0.1, 1.0)
-        result["UCL"] = data_max + distance * 0.1
 
     return result

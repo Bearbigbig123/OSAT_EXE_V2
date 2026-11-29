@@ -37,14 +37,13 @@ class OneSidedControlLimitTests(unittest.TestCase):
         self.assertTrue(pd.isna(plotted["Target"]))
         self.assertTrue(pd.isna(source["LCL"]))
 
-    def test_bigger_plot_derives_ucl_above_data(self):
+    def test_bigger_plot_keeps_missing_ucl_hidden(self):
         source = {
             "Characteristics": "Bigger", "LCL": 80, "UCL": np.nan,
             "Target": np.nan, "Resolution": 0.1,
         }
         plotted = chart_limits_for_plot(source, [90, 95, 100])
-        self.assertAlmostEqual(plotted["UCL"], 102.0)
-        self.assertGreater(plotted["UCL"], 100)
+        self.assertTrue(pd.isna(plotted["UCL"]))
         self.assertTrue(pd.isna(source["UCL"]))
 
     def test_control_limit_loader_accepts_one_sided_rows_without_target(self):
@@ -75,7 +74,7 @@ class OneSidedControlLimitTests(unittest.TestCase):
             frame, chart, pd.Timestamp("2026-11-06"), pd.Timestamp("2026-11-10")
         )
         labels = {text.get_text() for text in canvas.figure.axes[0].texts}
-        self.assertIn("UCL", labels)
+        self.assertNotIn("UCL", labels)
         self.assertIn("LCL", labels)
         self.assertNotIn("Target", labels)
 
