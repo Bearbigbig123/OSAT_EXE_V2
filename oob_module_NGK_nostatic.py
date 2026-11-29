@@ -3687,6 +3687,7 @@ def plot_spc_by_tool_group(
 
     artists = []
     featured_handles = {}
+    previous_is_other = False
     for i, tool in enumerate(unique_tools):
         subset = df[df['Matching'] == tool]
         tool_info = tool_shift_info.get(str(tool), {})
@@ -3697,6 +3698,7 @@ def plot_spc_by_tool_group(
             is_shift_tool = bool(is_shift_tool)
         show_shift_marker = is_shift_tool
         is_featured = str(tool) in featured_set
+        is_other = str(tool) in other_set
 
         # Keep normal tools visually quiet.  Only tools that triggered the
         # by-tool shift rule receive a light-yellow group background.
@@ -3728,9 +3730,9 @@ def plot_spc_by_tool_group(
         artists.append(ln)
         if is_featured:
             featured_handles[str(tool)] = ln
-        if i > 0:
+        if i > 0 and not (is_other and previous_is_other):
             ax.axvline(x=subset.index.min() - 0.5, color='gray', linestyle=':', alpha=0.4, zorder=1)
-        if weekly_start is not None:
+        if weekly_start is not None and is_featured:
             weekly_mask = subset['point_time'] >= weekly_start
             if weekly_end is not None:
                 weekly_mask &= subset['point_time'] <= weekly_end
@@ -3746,6 +3748,7 @@ def plot_spc_by_tool_group(
                     zorder=2,
                 )
                 has_period_separator = True
+        previous_is_other = is_other
     others_handle = None
     if other_set:
         others_handle, = ax.plot(

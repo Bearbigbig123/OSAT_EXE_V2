@@ -106,6 +106,10 @@ class OneSidedControlLimitTests(unittest.TestCase):
         self.assertEqual(len(legend_labels), 11)
         self.assertTrue(legend_labels[0].startswith("Tool11 (P50 K=3.20)"))
         self.assertEqual(legend_labels[-1], "Others (2 tools)")
+        dotted_boundaries = [
+            line for line in canvas.figure.axes[0].lines if line.get_linestyle() == ":"
+        ]
+        self.assertEqual(len(dotted_boundaries), 10)
 
 
 if __name__ == "__main__":
