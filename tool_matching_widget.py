@@ -115,6 +115,124 @@ def matching_alarm_result(mean_index, sigma_index, k_value, sigma, sigma_referen
     return False, ""
 
 
+def build_alarm_ppt_sections(all_results, mean_threshold=1.0):
+    """Group and sort export rows for the severity-sectioned alarm deck."""
+    columns = [
+        "Need_matching", "AbnormalType", "GroupName", "ChartName", "matching_group",
+        "mean_matching_index", "sigma_matching_index", "K", "mean", "sigma",
+        "mean_median", "sigma_median", "samplesize", "characteristic",
+    ]
+    records = []
+    for values in all_results or []:
+        record = dict(zip(columns, values))
+        if not record.get("Need_matching"):
+            continue
+        try:
+            record["_mean"] = float(record["mean_matching_index"])
+            record["_sigma"] = float(record["sigma_matching_index"])
+        except (TypeError, ValueError):
+            continue
+        alarm_type = str(record.get("AbnormalType", ""))
+        if "Mean" in alarm_type and "Sigma" in alarm_type:
+            record["_category"] = "Mean & Sigma Mismatching"
+        elif alarm_type == "Mean":
+            record["_category"] = "Only Mean Mismatching"
+        elif alarm_type == "Sigma":
+            record["_category"] = "Only Sigma Mismatching"
+        else:
+            continue
+        records.append(record)
+
+    try:
+        mean_threshold_value = float(mean_threshold)
+    except (TypeError, ValueError):
+        mean_threshold_value = 1.0
+    mean_threshold_label = format_matching_value(mean_threshold_value)
+    mean_bands = [
+        ("Mean Index >= 5 sigma", lambda value: value >= 5),
+        ("3 sigma <= Mean Index < 5 sigma", lambda value: 3 <= value < 5),
+        ("2 sigma <= Mean Index < 3 sigma", lambda value: 2 <= value < 3),
+        (f"{mean_threshold_label} sigma <= Mean Index < 2 sigma", lambda value: mean_threshold_value <= value < 2),
+    ]
+    sigma_bands = [
+        ("Sigma Index >= Alarm Threshold", lambda value: True),
+    ]
+    sections = []
+    for category in ("Mean & Sigma Mismatching", "Only Mean Mismatching", "Only Sigma Mismatching"):
+        category_rows = [record for record in records if record["_category"] == category]
+        bands = sigma_bands if category == "Only Sigma Mismatching" else mean_bands
+        value_key = "_sigma" if category == "Only Sigma Mismatching" else "_mean"
+        for band_label, predicate in bands:
+            band_rows = [record for record in category_rows if predicate(record[value_key])]
+            if not band_rows:
+                continue
+            if category == "Mean & Sigma Mismatching":
+                band_rows.sort(key=lambda record: (-record["_sigma"], -record["_mean"], str(record["GroupName"]), str(record["ChartName"]), str(record["matching_group"])))
+            elif category == "Only Mean Mismatching":
+                band_rows.sort(key=lambda record: (-record["_mean"], str(record["GroupName"]), str(record["ChartName"]), str(record["matching_group"])))
+            else:
+                band_rows.sort(key=lambda record: (-record["_sigma"], str(record["GroupName"]), str(record["ChartName"]), str(record["matching_group"])))
+            sections.append({"category": category, "band": band_label, "records": band_rows})
+    return sections
+
+
+def select_matching_detail_tools(records, focus_group, abnormal_type, settings, max_tools=10):
+    """Select/order tools for a detail plot without changing analysis results."""
+    focus = str(focus_group)
+    prepared = []
+    for record in records:
+        item = dict(record)
+        item["group"] = str(item.get("group", ""))
+        item["is_alarm"] = matching_alarm_result(
+            item.get("mean_index"), item.get("sigma_index"), item.get("K"),
+            item.get("sigma"), item.get("sigma_median"), settings,
+        )[0]
+        prepared.append(item)
+
+    available = [item for item in prepared if item["group"]]
+    focus_item = next((item for item in available if item["group"] == focus), None)
+    reference_pool = [item for item in available if item["group"] != focus and not item["is_alarm"]]
+    if not reference_pool:
+        reference_pool = [item for item in available if item["group"] != focus]
+
+    def numeric(item, key):
+        try:
+            value = float(item.get(key))
+            return value if np.isfinite(value) else float("inf")
+        except (TypeError, ValueError):
+            return float("inf")
+
+    alarm_text = str(abnormal_type or "").lower()
+    if "mean" in alarm_text and "sigma" in alarm_text:
+        def reference_key(item):
+            mean_threshold = float(settings.get("mean_index_threshold", 1.0)) if settings.get("mean_index_enabled", False) else 1.0
+            sigma_threshold = (float(settings.get("sigma_index_threshold", 2.0))
+                               if settings.get("sigma_index_enabled", False) else numeric(item, "K"))
+            sigma_threshold = sigma_threshold if np.isfinite(sigma_threshold) and sigma_threshold > 0 else 2.0
+            return (max(numeric(item, "mean_index") / mean_threshold,
+                        numeric(item, "sigma_index") / sigma_threshold),
+                    -numeric(item, "count"), item["group"])
+    elif "sigma" in alarm_text:
+        reference_key = lambda item: (numeric(item, "sigma_index"), -numeric(item, "count"), item["group"])
+    else:
+        reference_key = lambda item: (numeric(item, "mean_index"), -numeric(item, "count"), item["group"])
+
+    reference_item = min(reference_pool, key=reference_key) if reference_pool else None
+    reserved = {focus}
+    if reference_item:
+        reserved.add(reference_item["group"])
+    volume_items = sorted(
+        (item for item in available if item["group"] not in reserved),
+        key=lambda item: (-numeric(item, "count"), item["group"]),
+    )[:max(0, max_tools - len(reserved))]
+    ordered = [item["group"] for item in volume_items]
+    if reference_item:
+        ordered.append(reference_item["group"])
+    if focus_item:
+        ordered.append(focus)
+    return ordered, (reference_item["group"] if reference_item else None)
+
+
 def matching_axis_layout(tool_count):
     """Keep Tool labels readable through at least 20 groups."""
     if tool_count <= 10:
@@ -588,6 +706,7 @@ class ToolMatchingWidget(QtWidgets.QWidget):
         self.formula_btn.setText(f"📊 {tr('formula_explanation')}")
         self.run_btn.setText(f"▶ {tr('run_analysis')}")
         self.export_btn.setText(tr('export_to_excel'))
+        self.export_ppt_btn.setText("Export Alarm PPT")
         if self.status_label.text() in ["Ready", "準備就緒"]:
             self.status_label.setText(tr("ready"))
         
@@ -665,6 +784,19 @@ class ToolMatchingWidget(QtWidgets.QWidget):
         self.export_btn.setEnabled(False)
         self.export_btn.clicked.connect(self.export_data)
         button_layout.addWidget(self.export_btn)
+
+        self.export_ppt_btn = QtWidgets.QPushButton("Export Alarm PPT")
+        self.export_ppt_btn.setMinimumHeight(45)
+        self.export_ppt_btn.setFont(btn_font)
+        self.export_ppt_btn.setStyleSheet("""
+            QPushButton { background-color: #C2410C; color: white; border: none; border-radius: 8px; padding: 10px 20px; font-weight: bold; }
+            QPushButton:hover { background-color: #EA580C; }
+            QPushButton:pressed { background-color: #9A3412; }
+            QPushButton:disabled { background-color: #cccccc; color: #666666; }
+        """)
+        self.export_ppt_btn.setEnabled(False)
+        self.export_ppt_btn.clicked.connect(self.export_alarm_ppt)
+        button_layout.addWidget(self.export_ppt_btn)
 
         button_layout.addStretch()
         top_layout.addLayout(button_layout)
@@ -797,6 +929,7 @@ class ToolMatchingWidget(QtWidgets.QWidget):
 
         results = []
         self.chart_figures = {}
+        self.chart_plot_data = {}
         self.outlier_counts = {}
         total_charts = len(all_charts_info)
 
@@ -908,6 +1041,7 @@ class ToolMatchingWidget(QtWidgets.QWidget):
                 self._create_boxplot_single(mean_df if not mean_df.empty else subdf, gname, cname, results)
 
         self.progress_bar.setVisible(False)
+        self.analysis_results = results
         self._display_results(results)
 
     def _analyze_two_groups(self, group_stats, gname, cname, characteristic, results):
@@ -1036,7 +1170,7 @@ class ToolMatchingWidget(QtWidgets.QWidget):
                 'Insufficient Data' if K=="No Comparison" else sigma_index,
                 K, mean, std, mean_median, median_sigma, n, characteristic])
 
-    def _create_boxplot_single(self, subdf, gname, cname, results):
+    def _create_boxplot_single(self, subdf, gname, cname, results, focus_group=None, abnormal_type=""):
         try:
             import matplotlib.pyplot as plt
             import numpy as np
@@ -1045,31 +1179,70 @@ class ToolMatchingWidget(QtWidgets.QWidget):
 
         subdf = normalize_matching_groups(subdf)
         subdf = filter_plot_eligible_tools(subdf)
+        if focus_group is None:
+            if not hasattr(self, "chart_plot_data"):
+                self.chart_plot_data = {}
+            self.chart_plot_data[(gname, cname)] = subdf.copy()
         unique_groups = sorted(subdf["matching_group"].unique(), key=lambda x: str(x))
-        labels = [str(mg) for mg in unique_groups]
 
         if subdf.empty or not any(len(grp["point_val"]) > 0 for _, grp in subdf.groupby("matching_group")):
-            self.chart_figures[(gname, cname)] = {'scatter': None, 'box': None}
-            return
+            if focus_group is None:
+                self.chart_figures[(gname, cname)] = {'scatter': None, 'box': None}
+            return {'scatter': None, 'box': None}
 
         box_data = [subdf[subdf["matching_group"] == mg]["point_val"].values for mg in unique_groups]
         group_stats = subdf.groupby("matching_group")["point_val"].agg(['mean', 'std', 'count'])
-        styles = build_by_tool_plot_styles(labels)
         alarm_groups = {
             str(row[2])
             for row in results
             if len(row) >= 13 and str(row[0]) == str(gname) and str(row[1]) == str(cname)
             and matching_alarm_result(row[4], row[5], row[6], row[8], row[10], self.tool_matching_settings)[0]
         }
-        axis_layout = matching_axis_layout(len(unique_groups))
+        reference_group = None
+        other_groups = []
+        if focus_group is not None:
+            eligible_groups = {str(mg) for mg in unique_groups}
+            chart_records = [
+                {"group": row[2], "mean_index": row[4], "sigma_index": row[5],
+                 "K": row[6], "sigma": row[8], "sigma_median": row[10], "count": row[11]}
+                for row in results
+                if len(row) >= 13 and str(row[0]) == str(gname) and str(row[1]) == str(cname)
+                and str(row[2]) in eligible_groups
+            ]
+            selected, reference_group = select_matching_detail_tools(
+                chart_records, focus_group, abnormal_type, self.tool_matching_settings,
+            )
+            other_groups = [mg for mg in unique_groups if str(mg) not in set(selected)]
+            unique_groups = selected
+        labels = [str(mg) for mg in unique_groups]
+        display_labels = (["Others"] if other_groups else []) + labels
+        styles = build_by_tool_plot_styles(labels)
+        if reference_group in styles:
+            styles[reference_group] = {**styles[reference_group], "color": "#2563EB"}
+        if str(focus_group) in styles:
+            styles[str(focus_group)] = {**styles[str(focus_group)], "color": "#DC2626"}
+        axis_layout = matching_axis_layout(len(display_labels))
         figure_size = (axis_layout["figure_width"], 4.8)
 
         # 1. SPC 風格圖表
         scatter_fig, scatter_ax = plt.subplots(figsize=figure_size)
         x_position = 0
+        group_positions = []
+        group_ranges = {}
+        if other_groups:
+            other_width = max(len(subdf[subdf["matching_group"] == mg]) for mg in other_groups)
+            for mg in other_groups:
+                group_data = subdf[subdf["matching_group"] == mg].sort_values("point_time")
+                x_vals = np.arange(x_position, x_position + len(group_data))
+                scatter_ax.scatter(x_vals, group_data["point_val"].values, color="#9CA3AF",
+                                   marker='o', alpha=0.18, s=24, zorder=1)
+            group_positions.append(x_position + other_width / 2 - 0.5)
+            scatter_ax.axvline(x=x_position + other_width - 0.5, color='gray', alpha=0.3, zorder=1)
+            x_position += other_width
         for i, mg in enumerate(unique_groups):
             group_data = subdf[subdf["matching_group"] == mg].sort_values("point_time")
             if not group_data.empty:
+                range_start = x_position - 0.5
                 x_vals = np.arange(x_position, x_position + len(group_data))
                 y_vals = group_data["point_val"].values
                 style = styles[str(mg)]
@@ -1083,42 +1256,85 @@ class ToolMatchingWidget(QtWidgets.QWidget):
                     x_vals, y_vals, color=style["color"],
                     alpha=0.8 if is_alarm else 0.3, linewidth=1, zorder=2,
                 )
+                group_positions.append(x_position + len(group_data) / 2 - 0.5)
+                group_ranges[str(mg)] = (range_start, x_position + len(group_data) - 0.5)
                 if i < len(unique_groups) - 1:
                     scatter_ax.axvline(x=x_position + len(group_data) - 0.5, color='gray', linestyle='-', alpha=0.3, zorder=1)
                 x_position += len(group_data)
 
-        scatter_ax.set_title(f"SPC Chart: {gname} - {cname}", fontsize=10)
+        # Detail view: make the compared roles obvious without consuming chart
+        # width with a long per-Tool legend.
+        if focus_group is not None:
+            if str(reference_group) in group_ranges:
+                scatter_ax.axvspan(*group_ranges[str(reference_group)], color="#DBEAFE", alpha=0.75, zorder=0)
+            if str(focus_group) in group_ranges:
+                scatter_ax.axvspan(*group_ranges[str(focus_group)], color="#FEE2E2", alpha=0.78, zorder=0)
+
+        detail_note = ""
+        if focus_group is not None:
+            detail_note = (
+                f"\n{len(unique_groups)} shown (volume + reference + alarm)"
+                f"  |  {len(other_groups)} in Others"
+            )
+        scatter_ax.set_title(f"SPC Chart: {gname} - {cname}{detail_note}", fontsize=10)
         scatter_ax.set_ylabel("Point Value")
         scatter_ax.grid(True, linestyle='--', alpha=0.3, zorder=0)
 
         if unique_groups:
-            group_positions, x_pos = [], 0
-            for mg in unique_groups:
-                group_size = len(subdf[subdf["matching_group"] == mg])
-                group_positions.append(x_pos + group_size/2 - 0.5)
-                x_pos += group_size
             scatter_ax.set_xticks(group_positions)
             scatter_ax.set_xticklabels(
-                labels,
+                display_labels,
                 rotation=axis_layout["rotation"],
                 ha='right',
                 fontsize=axis_layout["fontsize"],
             )
             scatter_ax.tick_params(axis='x', which='minor', bottom=True, top=False)
 
-        scatter_ax.legend(
-            loc='upper left', bbox_to_anchor=(1.01, 1),
-            fontsize=7 if len(unique_groups) > 10 else 'small',
-            ncol=axis_layout["legend_columns"],
-        )
+        handles, legend_names = scatter_ax.get_legend_handles_labels()
+        if other_groups:
+            from matplotlib.lines import Line2D
+            handles.insert(0, Line2D([0], [0], marker='o', linestyle='None', color='#9CA3AF'))
+            legend_names.insert(0, 'Others')
+        if focus_group is not None:
+            from matplotlib.patches import Patch
+            status_handles = [
+                Patch(facecolor="#FEE2E2", edgecolor="#DC2626", label=f"Alarm: {focus_group}"),
+            ]
+            if reference_group is not None:
+                status_handles.append(Patch(
+                    facecolor="#DBEAFE", edgecolor="#2563EB",
+                    label=f"Median reference: {reference_group}",
+                ))
+            if other_groups:
+                status_handles.append(Patch(facecolor="#E5E7EB", edgecolor="#9CA3AF", label="Others"))
+            scatter_ax.legend(handles=status_handles, loc="upper left", fontsize=8, framealpha=0.95)
+        else:
+            scatter_ax.legend(
+                handles, legend_names,
+                loc='upper left', bbox_to_anchor=(1.01, 1),
+                fontsize=7 if len(unique_groups) > 10 else 'small',
+                ncol=axis_layout["legend_columns"],
+            )
         scatter_fig.tight_layout()
 
         # 2. 盒鬚圖
         box_fig, box_ax = plt.subplots(figsize=figure_size)
+        if other_groups:
+            others_data = subdf[subdf["matching_group"].isin(other_groups)]["point_val"].values
+            box_data = [others_data] + [subdf[subdf["matching_group"] == mg]["point_val"].values for mg in unique_groups]
+        else:
+            box_data = [subdf[subdf["matching_group"] == mg]["point_val"].values for mg in unique_groups]
         if box_data:
-            bp = box_ax.boxplot(box_data, tick_labels=labels, patch_artist=True, widths=0.6)
-            for i, (patch, mg) in enumerate(zip(bp['boxes'], unique_groups)):
-                style = styles[str(mg)]
+            bp = box_ax.boxplot(box_data, tick_labels=display_labels, patch_artist=True, widths=0.6)
+            plot_groups = ([None] if other_groups else []) + list(unique_groups)
+            if focus_group is not None:
+                for position, mg in enumerate(plot_groups, start=1):
+                    if str(mg) == str(reference_group):
+                        box_ax.axvspan(position - 0.5, position + 0.5, color="#DBEAFE", alpha=0.75, zorder=0)
+                    if str(mg) == str(focus_group):
+                        box_ax.axvspan(position - 0.5, position + 0.5, color="#FEE2E2", alpha=0.78, zorder=0)
+            for i, (patch, mg) in enumerate(zip(bp['boxes'], plot_groups)):
+                style = {"color": "#9CA3AF", "marker": "o"} if mg is None else styles[str(mg)]
                 is_alarm = str(mg) in alarm_groups
                 alpha = 0.95 if is_alarm else 0.45
                 patch.set_facecolor(style["color"])
@@ -1134,32 +1350,49 @@ class ToolMatchingWidget(QtWidgets.QWidget):
                     bp['fliers'][i].set_marker(style["marker"])
                     bp['fliers'][i].set_markeredgecolor(style["color"])
                     bp['fliers'][i].set_alpha(alpha)
-            legend_labels = [
+            legend_labels = ([f"Others: n={len(box_data[0])}"] if other_groups else []) + [
                 f"{label}: μ={format_matching_value(group_stats.loc[mg, 'mean'])}, "
                 f"σ={format_matching_value(group_stats.loc[mg, 'std'])}, n={int(group_stats.loc[mg, 'count'])}"
                 for label, mg in zip(labels, unique_groups)
             ]
-            box_ax.legend(
-                [bp["boxes"][i] for i in range(len(labels))], legend_labels,
-                loc='upper left', bbox_to_anchor=(1.01, 1),
-                fontsize=6.5 if len(unique_groups) > 10 else 'small',
-                ncol=axis_layout["legend_columns"],
-            )
+            if focus_group is not None:
+                from matplotlib.patches import Patch
+                status_handles = [
+                    Patch(facecolor="#FEE2E2", edgecolor="#DC2626", label=f"Alarm: {focus_group}"),
+                ]
+                if reference_group is not None:
+                    status_handles.append(Patch(
+                        facecolor="#DBEAFE", edgecolor="#2563EB",
+                        label=f"Median reference: {reference_group}",
+                    ))
+                if other_groups:
+                    status_handles.append(Patch(facecolor="#E5E7EB", edgecolor="#9CA3AF", label="Others"))
+                box_ax.legend(handles=status_handles, loc="upper left", fontsize=8, framealpha=0.95)
+            else:
+                box_ax.legend(
+                    [bp["boxes"][i] for i in range(len(display_labels))], legend_labels,
+                    loc='upper left', bbox_to_anchor=(1.01, 1),
+                    fontsize=6.5 if len(unique_groups) > 10 else 'small',
+                    ncol=axis_layout["legend_columns"],
+                )
 
-        box_ax.set_title(f"Boxplot: {gname} - {cname}", fontsize=10)
+        box_ax.set_title(f"Boxplot: {gname} - {cname}{detail_note}", fontsize=10)
         box_ax.set_ylabel("Point Value")
         box_ax.grid(True, linestyle='--', alpha=0.6)
         box_ax.set_xticklabels(
-            labels,
+            display_labels,
             rotation=axis_layout["rotation"],
             ha='right',
             fontsize=axis_layout["fontsize"],
         )
         box_fig.tight_layout()
 
-        self.chart_figures[(gname, cname)] = {'scatter': scatter_fig, 'box': box_fig}
+        figures = {'scatter': scatter_fig, 'box': box_fig}
+        if focus_group is None:
+            self.chart_figures[(gname, cname)] = figures
         plt.close(scatter_fig)
         plt.close(box_fig)
+        return figures
 
     def _display_results(self, results):
             self.report_data = {}
@@ -1281,11 +1514,13 @@ class ToolMatchingWidget(QtWidgets.QWidget):
             self.current_export_data = all_table_rows
             if all_table_rows:
                 self.export_btn.setEnabled(True)
+                self.export_ppt_btn.setEnabled(bool(abnormal_ui_rows))
                 if len(abnormal_ui_rows) > 0:
                     self.status_label.setText(f"Analysis completed. Found {len(abnormal_ui_rows)} items requiring attention. Click Export to save results.")
                 else:
                     self.status_label.setText(f"Analysis completed. All matching groups are Normal. Click Export to save results.")
             else:
+                self.export_ppt_btn.setEnabled(False)
                 self.status_label.setText("Analysis completed, but no data available.")
 
     def export_data(self):
@@ -1307,6 +1542,355 @@ class ToolMatchingWidget(QtWidgets.QWidget):
         QtWidgets.QApplication.processEvents()
 
         QtCore.QTimer.singleShot(100, self._process_export)
+
+    def export_alarm_ppt(self):
+        mean_threshold = (
+            self.tool_matching_settings.get("mean_index_threshold", 1.0)
+            if self.tool_matching_settings.get("mean_index_enabled", False)
+            else 1.0
+        )
+        sections = build_alarm_ppt_sections(self.current_export_data, mean_threshold=mean_threshold)
+        alarm_count = sum(len(section["records"]) for section in sections)
+        if not alarm_count:
+            QtWidgets.QMessageBox.information(self, "No Alarms", "No Tool Matching alarms are available for PowerPoint export.")
+            return
+
+        self.ppt_export_dialog = QtWidgets.QProgressDialog(
+            "Preparing alarm report...", tr('cancel'), 0, alarm_count, self,
+        )
+        self.ppt_export_dialog.setWindowTitle("Export Alarm PowerPoint")
+        self.ppt_export_dialog.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
+        self.ppt_export_dialog.setMinimumWidth(460)
+        self.ppt_export_dialog.setAutoReset(False)
+        self.ppt_export_dialog.setAutoClose(False)
+        self.ppt_export_dialog.setMinimumDuration(0)
+        self.ppt_export_dialog.show()
+        QtWidgets.QApplication.processEvents()
+
+        try:
+            output_path = self._export_alarm_ppt(
+                sections,
+                progress_callback=lambda current, label: self._update_ppt_progress(current, label),
+            )
+        except ImportError as exc:
+            import sys
+            self.ppt_export_dialog.close()
+            QtWidgets.QMessageBox.critical(
+                self, "Missing Package",
+                "PowerPoint export could not import a required module.\n\n"
+                f"Actual error: {exc}\n"
+                f"Python: {sys.executable}\n\n"
+                f"Install into this exact interpreter with:\n{sys.executable} -m pip install python-pptx",
+            )
+            return
+        except Exception as exc:
+            self.ppt_export_dialog.close()
+            QtWidgets.QMessageBox.critical(self, "PowerPoint Export Failed", str(exc))
+            return
+
+        was_cancelled = self.ppt_export_dialog.wasCanceled()
+        self.ppt_export_dialog.close()
+        if was_cancelled or not output_path:
+            QtWidgets.QMessageBox.information(self, "Export Cancelled", "PowerPoint export was cancelled.")
+            return
+        QtWidgets.QMessageBox.information(self, "Export Successful", f"Alarm report saved to:\n{output_path}")
+        self.status_label.setText(f"PowerPoint exported: {os.path.basename(output_path)}")
+
+    def _update_ppt_progress(self, current, label):
+        if self.ppt_export_dialog.wasCanceled():
+            return False
+        self.ppt_export_dialog.setValue(current)
+        self.ppt_export_dialog.setLabelText(label)
+        QtWidgets.QApplication.processEvents()
+        return not self.ppt_export_dialog.wasCanceled()
+
+    def _export_alarm_ppt(self, sections, progress_callback=None):
+        import tempfile
+        import shutil
+        from pptx import Presentation
+        from pptx.enum.shapes import MSO_SHAPE
+        from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
+        from pptx.dml.color import RGBColor
+        from pptx.util import Inches, Pt
+
+        presentation = Presentation()
+        presentation.slide_width = Inches(13.333)
+        presentation.slide_height = Inches(7.5)
+        blank_layout = presentation.slide_layouts[6]
+        navy, red, orange = RGBColor(31, 58, 93), RGBColor(192, 38, 45), RGBColor(194, 65, 12)
+        pale_gray, white = RGBColor(245, 247, 250), RGBColor(255, 255, 255)
+
+        def add_text(slide, text_value, left, top, width, height, font_size=12, bold=False,
+                     color=RGBColor(32, 42, 56), align=PP_ALIGN.LEFT, fill=None,
+                     border=None, margin=0.08, valign=MSO_ANCHOR.MIDDLE):
+            shape = slide.shapes.add_textbox(Inches(left), Inches(top), Inches(width), Inches(height))
+            if fill is not None or border is not None:
+                shape = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(left), Inches(top), Inches(width), Inches(height))
+                shape.fill.solid()
+                shape.fill.fore_color.rgb = fill or white
+                shape.line.color.rgb = border or fill or white
+            frame = shape.text_frame
+            frame.clear()
+            frame.margin_left = frame.margin_right = Inches(margin)
+            frame.margin_top = frame.margin_bottom = Inches(0.03)
+            frame.vertical_anchor = valign
+            paragraph = frame.paragraphs[0]
+            paragraph.text = str(text_value)
+            paragraph.alignment = align
+            run = paragraph.runs[0]
+            run.font.name = "Arial"
+            run.font.size = Pt(font_size)
+            run.font.bold = bold
+            run.font.color.rgb = color
+            return shape
+
+        def add_section_slide(section):
+            slide = presentation.slides.add_slide(blank_layout)
+            background = slide.background.fill
+            background.solid()
+            background.fore_color.rgb = navy
+            add_text(slide, section["category"], 0.85, 1.65, 11.6, 0.8, 30, True, white, PP_ALIGN.CENTER)
+            add_text(slide, f"Next Section: {section['band']}", 1.15, 2.65, 11.0, 0.75, 23, True, white, PP_ALIGN.CENTER, orange, orange)
+            add_text(slide, f"{len(section['records'])} alarm tool(s)", 1.2, 3.75, 10.9, 0.5, 17, False, RGBColor(220, 229, 239), PP_ALIGN.CENTER)
+            add_text(slide, "Tool Matching Alarm Review", 1.2, 6.65, 10.9, 0.35, 11, False, RGBColor(185, 199, 216), PP_ALIGN.CENTER)
+
+        def add_metric(slide, label, value, left, width, alarm=False):
+            add_text(slide, label, left, 1.14, width, 0.28, 8, True, RGBColor(85, 98, 112), PP_ALIGN.CENTER, pale_gray, RGBColor(210, 216, 224))
+            add_text(slide, format_matching_value(value, index_value="Index" in label, detailed=True), left, 1.42, width, 0.38, 12, True, red if alarm else navy, PP_ALIGN.CENTER, white, RGBColor(210, 216, 224))
+
+        def add_placeholder(slide, title, left, top, width, height):
+            shape = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(left), Inches(top), Inches(width), Inches(height))
+            shape.fill.solid()
+            shape.fill.fore_color.rgb = white
+            shape.line.color.rgb = RGBColor(160, 170, 181)
+            shape.line.dash_style = 2
+            add_text(slide, title, left + 0.08, top + 0.08, width - 0.16, 0.28, 10, True, navy)
+            return shape
+
+        def add_summary_slides():
+            ordered_records = [record for section in sections for record in section["records"]]
+            rows_per_slide = 12
+            page_count = max(1, (len(ordered_records) + rows_per_slide - 1) // rows_per_slide)
+            headers = ["Priority", "Alarm Tool", "Group / Chart", "Alarm Type", "Mean Index", "Sigma Index", "Severity"]
+            column_widths = [0.65, 1.25, 3.65, 1.55, 1.05, 1.05, 3.43]
+
+            for page_index in range(page_count):
+                page_records = ordered_records[page_index * rows_per_slide:(page_index + 1) * rows_per_slide]
+                slide = presentation.slides.add_slide(blank_layout)
+                add_text(slide, "Tool Matching Alarm Summary", 0, 0, 13.333, 0.68, 25, True, white, fill=navy, border=navy, margin=0.35)
+                subtitle = f"{len(ordered_records)} alarm tool(s)  |  Sorted by mismatch type and severity"
+                if page_count > 1:
+                    subtitle += f"  |  Summary {page_index + 1}/{page_count}"
+                add_text(slide, subtitle, 0.35, 0.78, 12.63, 0.42, 11, True, navy, fill=pale_gray, border=RGBColor(210, 216, 224), margin=0.12)
+
+                table_shape = slide.shapes.add_table(
+                    len(page_records) + 1, len(headers),
+                    Inches(0.35), Inches(1.4), Inches(12.63), Inches(5.48),
+                )
+                table = table_shape.table
+                for index, width in enumerate(column_widths):
+                    table.columns[index].width = Inches(width)
+
+                for column_index, header in enumerate(headers):
+                    cell = table.cell(0, column_index)
+                    cell.text = header
+                    cell.fill.solid()
+                    cell.fill.fore_color.rgb = navy
+                    cell.margin_left = cell.margin_right = Inches(0.04)
+                    paragraph = cell.text_frame.paragraphs[0]
+                    paragraph.alignment = PP_ALIGN.CENTER
+                    paragraph.runs[0].font.name = "Arial"
+                    paragraph.runs[0].font.size = Pt(9)
+                    paragraph.runs[0].font.bold = True
+                    paragraph.runs[0].font.color.rgb = white
+
+                for row_index, record in enumerate(page_records, start=1):
+                    alarm_type = {
+                        "Mean, Sigma": "Mean + Sigma",
+                        "Mean": "Only Mean",
+                        "Sigma": "Only Sigma",
+                    }.get(str(record["AbnormalType"]), str(record["AbnormalType"]))
+                    severity = next(
+                        section["band"] for section in sections if record in section["records"]
+                    )
+                    values = [
+                        page_index * rows_per_slide + row_index,
+                        record["matching_group"],
+                        f"{record['GroupName']} / {record['ChartName']}",
+                        alarm_type,
+                        format_matching_value(record["mean_matching_index"], index_value=True),
+                        format_matching_value(record["sigma_matching_index"], index_value=True),
+                        severity,
+                    ]
+                    row_fill = (
+                        RGBColor(254, 242, 242) if alarm_type == "Mean + Sigma"
+                        else RGBColor(255, 247, 237) if alarm_type == "Only Mean"
+                        else RGBColor(239, 246, 255)
+                    )
+                    for column_index, value in enumerate(values):
+                        cell = table.cell(row_index, column_index)
+                        cell.text = str(value)
+                        cell.fill.solid()
+                        cell.fill.fore_color.rgb = row_fill if row_index % 2 else white
+                        cell.margin_left = cell.margin_right = Inches(0.04)
+                        cell.margin_top = cell.margin_bottom = Inches(0.02)
+                        paragraph = cell.text_frame.paragraphs[0]
+                        paragraph.alignment = PP_ALIGN.LEFT if column_index in (1, 2, 6) else PP_ALIGN.CENTER
+                        run = paragraph.runs[0]
+                        run.font.name = "Arial"
+                        run.font.size = Pt(8)
+                        run.font.bold = column_index == 1
+                        run.font.color.rgb = navy
+
+                add_text(slide, "Priority order: Mean + Sigma > Only Mean > Only Sigma", 0.35, 7.02, 12.63, 0.26, 9, False, RGBColor(95, 105, 118), PP_ALIGN.RIGHT)
+
+        def add_count_summary_slide():
+            alarm_count = sum(len(section["records"]) for section in sections)
+            detail_summary_pages = max(1, (alarm_count + 11) // 12)
+            report_slide_count = 1 + detail_summary_pages + len(sections) + alarm_count
+            slide = presentation.slides.add_slide(blank_layout)
+            add_text(slide, "Tool Matching Alarm Count Summary", 0, 0, 13.333, 0.68, 25, True, white, fill=navy, border=navy, margin=0.35)
+
+            cards = [
+                ("TOTAL ALARM CASES", alarm_count, red),
+                ("SEVERITY SECTIONS", len(sections), orange),
+                ("TOTAL REPORT SLIDES", report_slide_count, navy),
+            ]
+            for index, (label, value, color) in enumerate(cards):
+                left = 0.35 + index * 4.31
+                add_text(slide, label, left, 0.9, 4.0, 0.34, 10, True, RGBColor(85, 98, 112), PP_ALIGN.CENTER, pale_gray, RGBColor(210, 216, 224))
+                add_text(slide, value, left, 1.24, 4.0, 0.72, 28, True, color, PP_ALIGN.CENTER, white, RGBColor(210, 216, 224))
+
+            headers = ["Mismatch Type", "Severity Level", "Alarm Slides"]
+            table_shape = slide.shapes.add_table(
+                len(sections) + 1, len(headers),
+                Inches(0.75), Inches(2.25), Inches(11.83), Inches(4.45),
+            )
+            table = table_shape.table
+            for index, width in enumerate((3.25, 6.75, 1.83)):
+                table.columns[index].width = Inches(width)
+            for column_index, header in enumerate(headers):
+                cell = table.cell(0, column_index)
+                cell.text = header
+                cell.fill.solid()
+                cell.fill.fore_color.rgb = navy
+                paragraph = cell.text_frame.paragraphs[0]
+                paragraph.alignment = PP_ALIGN.CENTER
+                run = paragraph.runs[0]
+                run.font.name = "Arial"
+                run.font.size = Pt(11)
+                run.font.bold = True
+                run.font.color.rgb = white
+
+            category_labels = {
+                "Mean & Sigma Mismatching": "Mean + Sigma",
+                "Only Mean Mismatching": "Only Mean",
+                "Only Sigma Mismatching": "Only Sigma",
+            }
+            for row_index, section in enumerate(sections, start=1):
+                values = [
+                    category_labels.get(section["category"], section["category"]),
+                    section["band"],
+                    len(section["records"]),
+                ]
+                row_fill = RGBColor(248, 250, 252) if row_index % 2 else white
+                for column_index, value in enumerate(values):
+                    cell = table.cell(row_index, column_index)
+                    cell.text = str(value)
+                    cell.fill.solid()
+                    cell.fill.fore_color.rgb = row_fill
+                    cell.margin_left = cell.margin_right = Inches(0.08)
+                    paragraph = cell.text_frame.paragraphs[0]
+                    paragraph.alignment = PP_ALIGN.CENTER if column_index == 2 else PP_ALIGN.LEFT
+                    run = paragraph.runs[0]
+                    run.font.name = "Arial"
+                    run.font.size = Pt(10)
+                    run.font.bold = column_index in (0, 2)
+                    run.font.color.rgb = navy
+
+            add_text(slide, "Alarm Slides count includes one response slide per alarm tool.", 0.75, 6.92, 11.83, 0.26, 9, False, RGBColor(95, 105, 118), PP_ALIGN.RIGHT)
+
+        temp_dir = tempfile.mkdtemp(prefix="tool_matching_ppt_")
+        exported = 0
+        try:
+            add_count_summary_slide()
+            add_summary_slides()
+            for section in sections:
+                add_section_slide(section)
+                for record in section["records"]:
+                    if progress_callback and not progress_callback(
+                        exported, f"{record['GroupName']} / {record['ChartName']} / {record['matching_group']}",
+                    ):
+                        return None
+                    slide = presentation.slides.add_slide(blank_layout)
+                    alarm_label = {
+                        "Mean, Sigma": "MEAN + SIGMA MISMATCH",
+                        "Mean": "MEAN MISMATCH",
+                        "Sigma": "SIGMA MISMATCH",
+                    }.get(str(record["AbnormalType"]), "TOOL MATCHING ALARM")
+                    add_text(
+                        slide, f"{record['matching_group']}  |  {alarm_label}",
+                        0, 0, 13.333, 0.62, 26, True, white,
+                        fill=navy, border=navy, margin=0.35,
+                    )
+                    add_text(
+                        slide, f"ALARM TOOL: {record['matching_group']}",
+                        0.35, 0.7, 2.55, 0.34, 11, True, white, PP_ALIGN.CENTER,
+                        fill=red, border=red, margin=0.08,
+                    )
+                    context = (
+                        f"Group: {record['GroupName']}   |   Chart: {record['ChartName']}"
+                        f"   |   Severity: {section['band']}"
+                    )
+                    add_text(
+                        slide, context, 3.02, 0.7, 9.96, 0.34, 9, True, navy,
+                        fill=pale_gray, border=RGBColor(210, 216, 224), margin=0.12,
+                    )
+
+                    metrics = [
+                        ("Mean Index", record["mean_matching_index"], "Mean" in str(record["AbnormalType"])),
+                        ("Sigma Index", record["sigma_matching_index"], "Sigma" in str(record["AbnormalType"])),
+                        ("Threshold / K", record["K"], False), ("Mean", record["mean"], False),
+                        ("Sigma", record["sigma"], False), ("Sample Size", record["samplesize"], False),
+                    ]
+                    metric_width = 6.25 / len(metrics)
+                    for index, (label, value, alarm) in enumerate(metrics):
+                        add_metric(slide, label, value, 0.35 + index * metric_width, metric_width, alarm)
+
+                    chart_key = (str(record["GroupName"]), str(record["ChartName"]))
+                    figures = None
+                    if hasattr(self, "chart_plot_data") and chart_key in self.chart_plot_data:
+                        figures = self._create_boxplot_single(
+                            self.chart_plot_data[chart_key], chart_key[0], chart_key[1],
+                            getattr(self, "analysis_results", []), str(record["matching_group"]),
+                            str(record["AbnormalType"]),
+                        )
+                    chart_specs = [("scatter", "SPC Trend", 1.96), ("box", "Tool Distribution", 4.35)]
+                    for chart_name, fallback_title, top in chart_specs:
+                        figure = figures.get(chart_name) if figures else None
+                        if figure is None:
+                            add_placeholder(slide, f"{fallback_title} - Chart unavailable", 0.35, top, 6.25, 2.2)
+                        else:
+                            image_path = os.path.join(temp_dir, f"{exported}_{chart_name}.png")
+                            figure.savefig(image_path, format="png", bbox_inches="tight", dpi=120, facecolor="white")
+                            slide.shapes.add_picture(image_path, Inches(0.35), Inches(top), Inches(6.25), Inches(2.2))
+
+                    add_placeholder(slide, "Root Cause", 6.85, 1.14, 6.13, 1.05)
+                    add_placeholder(slide, "Corrective / Preventive Action", 6.85, 2.3, 6.13, 1.15)
+                    fields = [("Owner", 6.85, 2.0), ("Due Date", 8.95, 1.9), ("Status", 10.95, 2.03)]
+                    for label, left, width in fields:
+                        add_placeholder(slide, label, left, 3.57, width, 0.63)
+                    add_placeholder(slide, "Supplier Evidence / Insert Image Here", 6.85, 4.32, 6.13, 2.23)
+                    add_text(slide, f"Severity: {section['band']}  |  Characteristic: {record['characteristic']}", 6.85, 6.68, 6.13, 0.3, 9, False, RGBColor(95, 105, 118), PP_ALIGN.RIGHT)
+                    exported += 1
+
+            output_path = self._get_resource_path("Tool_Matching_Alarm_Report.pptx")
+            presentation.save(output_path)
+            if progress_callback:
+                progress_callback(exported, "PowerPoint report completed")
+            return output_path
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
     def _process_export(self):
         cancelled = [False]
@@ -1436,8 +2020,11 @@ class ToolMatchingWidget(QtWidgets.QWidget):
         charts_container_widget = QtWidgets.QWidget()
         charts_layout = QtWidgets.QHBoxLayout(charts_container_widget)
 
-        if hasattr(self, 'chart_figures') and chart_key in self.chart_figures:
-            figures = self.chart_figures[chart_key]
+        if hasattr(self, 'chart_plot_data') and chart_key in self.chart_plot_data:
+            figures = self._create_boxplot_single(
+                self.chart_plot_data[chart_key], chart_key[0], chart_key[1],
+                getattr(self, 'analysis_results', []), group_id, abnormal_type,
+            )
             if figures['scatter'] and figures['box']:
                 scatter_fig_copy = pickle.loads(pickle.dumps(figures['scatter']))
                 box_fig_copy = pickle.loads(pickle.dumps(figures['box']))

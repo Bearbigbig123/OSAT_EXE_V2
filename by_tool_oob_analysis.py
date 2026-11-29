@@ -177,10 +177,10 @@ def filter_by_tool_plot_data(
         for item in records
         if isinstance(item, Mapping) and bool(item.get("eligible", False))
     }
-    # A comparison view needs at least two eligible Tools. With zero or one,
-    # keep the raw By Tool view instead of producing an empty/single-Tool chart.
-    if len(eligible_tools) < MIN_BY_TOOL_PLOT_COMPARISON_TOOLS:
-        return frame
+    # Once rule details exist, never draw Tools that were judged ineligible.
+    # Zero eligible Tools intentionally returns an empty frame so the chart
+    # shows its explicit "No eligible By Tool Shift data" state. A single
+    # eligible Tool remains visible even though no peer comparison is possible.
     return frame[frame[matching_column].isin(eligible_tools)].copy()
 
 

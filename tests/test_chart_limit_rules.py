@@ -109,7 +109,13 @@ class OneSidedControlLimitTests(unittest.TestCase):
         dotted_boundaries = [
             line for line in canvas.figure.axes[0].lines if line.get_linestyle() == ":"
         ]
-        self.assertEqual(len(dotted_boundaries), 10)
+        self.assertEqual(len(dotted_boundaries), 0)
+        plotted_lines = [
+            line for line in canvas.figure.axes[0].lines
+            if len(line.get_xdata()) == 5
+        ]
+        self.assertEqual(list(plotted_lines[0].get_xdata()), list(range(0, 5)))
+        self.assertEqual(list(plotted_lines[1].get_xdata()), list(range(5, 10)))
 
 
 if __name__ == "__main__":

@@ -3640,6 +3640,7 @@ def plot_spc_by_tool_group(
         chart_info.get('by_tool_median_shift_all_tools_json', '[]'),
     )
     df['point_time'] = pd.to_datetime(df['point_time'])
+    df['Matching'] = df['Matching'].astype(str)
     df = df.sort_values(['Matching', 'point_time']).reset_index(drop=True)
     if df.empty:
         ax.text(0.5, 0.5, 'No eligible By Tool Shift data', ha='center', va='center', transform=ax.transAxes)
@@ -3648,16 +3649,6 @@ def plot_spc_by_tool_group(
         canvas._plot_args = (raw_df.copy(), chart_info.copy(), weekly_start_date, weekly_end_date, oob_info)
         canvas._plot_kind = 'spc_by_tool_group'
         return canvas
-    display_ooc_mask = get_ooc_mask(df['point_val'].values, chart_info.get('UCL'), chart_info.get('LCL'))
-    display_ooc_indices = np.flatnonzero(display_ooc_mask)
-    point_metadata = build_point_metadata(
-        df,
-        weekly_start_date=weekly_start_date,
-        weekly_end_date=weekly_end_date,
-        oob_info=oob_info,
-        ooc_indices=display_ooc_indices
-    )
-
     tool_shift_info = {}
     all_tools_json = chart_info.get('by_tool_median_shift_all_tools_json', '[]')
     shift_comparison_active = has_eligible_by_tool_shift(all_tools_json)
@@ -3670,9 +3661,24 @@ def plot_spc_by_tool_group(
     except Exception:
         tool_shift_info = {}
 
-    unique_tools = sorted(df['Matching'].unique(), key=lambda value: str(value))
     featured_tools, other_tools, alarm_tools = select_grouping_featured_tools(
         df, tool_shift_info, max_colored=10,
+    )
+    # Treat every non-featured Tool as one visual Others block.  Reordering
+    # before assigning x positions prevents gray Tools from being scattered
+    # between featured/alarm Tools merely because of their names.
+    unique_tools = list(other_tools) + list(featured_tools)
+    display_order = {tool: index for index, tool in enumerate(unique_tools)}
+    df['_tool_display_order'] = df['Matching'].map(display_order)
+    df = df.sort_values(['_tool_display_order', 'point_time']).drop(columns=['_tool_display_order']).reset_index(drop=True)
+    display_ooc_mask = get_ooc_mask(df['point_val'].values, chart_info.get('UCL'), chart_info.get('LCL'))
+    display_ooc_indices = np.flatnonzero(display_ooc_mask)
+    point_metadata = build_point_metadata(
+        df,
+        weekly_start_date=weekly_start_date,
+        weekly_end_date=weekly_end_date,
+        oob_info=oob_info,
+        ooc_indices=display_ooc_indices
     )
     featured_set = set(featured_tools)
     other_set = set(other_tools)
@@ -3687,8 +3693,7 @@ def plot_spc_by_tool_group(
 
     artists = []
     featured_handles = {}
-    previous_is_other = False
-    for i, tool in enumerate(unique_tools):
+    for tool in unique_tools:
         subset = df[df['Matching'] == tool]
         tool_info = tool_shift_info.get(str(tool), {})
         is_shift_tool = tool_info.get('highlight', False)
@@ -3730,8 +3735,6 @@ def plot_spc_by_tool_group(
         artists.append(ln)
         if is_featured:
             featured_handles[str(tool)] = ln
-        if i > 0 and not (is_other and previous_is_other):
-            ax.axvline(x=subset.index.min() - 0.5, color='gray', linestyle=':', alpha=0.4, zorder=1)
         if weekly_start is not None and is_featured:
             weekly_mask = subset['point_time'] >= weekly_start
             if weekly_end is not None:
@@ -3748,7 +3751,6 @@ def plot_spc_by_tool_group(
                     zorder=2,
                 )
                 has_period_separator = True
-        previous_is_other = is_other
     others_handle = None
     if other_set:
         others_handle, = ax.plot(

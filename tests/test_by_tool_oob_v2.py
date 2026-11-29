@@ -379,7 +379,7 @@ class CurrentByToolRuleTests(unittest.TestCase):
         filtered = filter_by_tool_plot_data(frame, "[]")
         pd.testing.assert_frame_equal(filtered, frame)
 
-    def test_by_tool_plot_with_no_eligible_tools_falls_back_to_raw_view(self):
+    def test_by_tool_plot_with_no_eligible_tools_returns_empty_view(self):
         frame = pd.DataFrame({"Matching": ["A", "B"], "point_val": [1, 2]})
         details = """[
             {"tool": "A", "eligible": false},
@@ -388,10 +388,10 @@ class CurrentByToolRuleTests(unittest.TestCase):
 
         filtered = filter_by_tool_plot_data(frame, details)
 
-        pd.testing.assert_frame_equal(filtered, frame)
+        self.assertTrue(filtered.empty)
         self.assertFalse(has_eligible_by_tool_shift(details))
 
-    def test_by_tool_plot_with_only_one_eligible_tool_falls_back_to_raw_view(self):
+    def test_by_tool_plot_with_only_one_eligible_tool_draws_only_that_tool(self):
         frame = pd.DataFrame({"Matching": ["A", "B"], "point_val": [1, 2]})
         details = """[
             {"tool": "A", "eligible": true},
@@ -400,7 +400,7 @@ class CurrentByToolRuleTests(unittest.TestCase):
 
         filtered = filter_by_tool_plot_data(frame, details)
 
-        pd.testing.assert_frame_equal(filtered, frame)
+        self.assertEqual(filtered["Matching"].tolist(), ["A"])
         self.assertFalse(has_eligible_by_tool_shift(details))
 
     def test_multi_rule_legend_shows_each_rule_k(self):
