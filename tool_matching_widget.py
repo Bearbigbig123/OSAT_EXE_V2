@@ -14,6 +14,19 @@ TOOL_OUTLIER_SIGMA = 2.5
 TOOL_MATCHING_MIN_POINTS = 5
 
 
+def tool_matching_sigma_denominator(sigma, chart_name, characteristic):
+    """Apply the minimum denominator for Smaller particle/PAR charts."""
+    try:
+        value = float(sigma)
+    except (TypeError, ValueError):
+        return sigma
+    chart_text = str(chart_name or "").lower()
+    is_particle_chart = any(token in chart_text for token in ("par", "particle"))
+    if str(characteristic or "").strip().lower() == "smaller" and is_particle_chart:
+        return max(value, 3.0)
+    return value
+
+
 def normalize_matching_groups(df, group_column="matching_group"):
     """Normalize missing/blank Tool identifiers so pandas grouping stays safe."""
     normalized = df.copy()
@@ -906,7 +919,9 @@ class ToolMatchingWidget(QtWidgets.QWidget):
         mean1, std1, n1 = row1["mean"], row1["std"], row1["count"]
         mean2, std2, n2 = row2["mean"], row2["std"], row2["count"]
 
-        min_sigma = min(std1, std2)
+        min_sigma = tool_matching_sigma_denominator(
+            min(std1, std2), cname, characteristic,
+        )
 
         if n1 < 5 or n2 < 5:
             results.append([gname, cname, group1, 'group_all', 'Insufficient Data', 'Insufficient Data', self.get_k_value(n1), mean1, std1, mean2, min_sigma, n1, characteristic])
@@ -955,6 +970,9 @@ class ToolMatchingWidget(QtWidgets.QWidget):
 
         mean_median = valid_stats['mean'].median() if not valid_stats.empty else 0
         median_sigma = valid_stats['std'].median() if not valid_stats.empty else 0
+        median_sigma = tool_matching_sigma_denominator(
+            median_sigma, cname, characteristic,
+        )
 
         for i, row in group_stats.iterrows():
             group, mean, std, n = row["matching_group"], row["mean"], row["std"], row["count"]
@@ -995,6 +1013,9 @@ class ToolMatchingWidget(QtWidgets.QWidget):
             
         mean_median = valid_mean_df["point_val"].median() if not valid_mean_df.empty else 0
         median_sigma = valid_sigma.median() if not valid_sigma.empty else 0
+        median_sigma = tool_matching_sigma_denominator(
+            median_sigma, cname, characteristic,
+        )
         
         for i, row in group_stats.iterrows():
             group, mean, std, n = row["matching_group"], row["mean"], row["std"], row["count"]

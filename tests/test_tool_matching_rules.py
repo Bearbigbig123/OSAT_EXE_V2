@@ -12,10 +12,41 @@ from tool_matching_widget import (
     matching_value_tooltip,
     normalize_matching_groups,
     remove_tool_outliers,
+    tool_matching_sigma_denominator,
 )
 
 
 class ToolMatchingRuleTests(unittest.TestCase):
+    def test_smaller_particle_and_par_charts_use_minimum_sigma_three(self):
+        self.assertEqual(tool_matching_sigma_denominator(1.2, "Particle_Count", "Smaller"), 3.0)
+        self.assertEqual(tool_matching_sigma_denominator(2.5, "PAR_Value", "Smaller"), 3.0)
+        self.assertEqual(tool_matching_sigma_denominator(4.0, "particle", "Smaller"), 4.0)
+        self.assertEqual(tool_matching_sigma_denominator(1.2, "Particle_Count", "Nominal"), 1.2)
+        self.assertEqual(tool_matching_sigma_denominator(1.2, "Regular_Chart", "Smaller"), 1.2)
+
+    def test_two_tool_smaller_particle_rule_uses_three_for_both_indices(self):
+        class Harness:
+            get_k_value = ToolMatchingWidget.get_k_value
+            calculate_mean_index = ToolMatchingWidget.calculate_mean_index
+
+        stats = pd.DataFrame({
+            "matching_group": ["Low", "High"],
+            "mean": [10.0, 16.0],
+            "std": [1.0, 2.0],
+            "count": [5, 5],
+        })
+        results = []
+
+        ToolMatchingWidget._analyze_two_groups(
+            Harness(), stats, "G", "Particle_Count", "Smaller", results
+        )
+
+        self.assertEqual(results[0][4], -2.0)
+        self.assertEqual(results[1][4], 2.0)
+        self.assertAlmostEqual(results[0][5], 1.0 / 3.0)
+        self.assertAlmostEqual(results[1][5], 2.0 / 3.0)
+        self.assertEqual(results[0][10], 3.0)
+
     def test_excel_images_use_filter_safe_move_and_size_anchors(self):
         import tempfile
         import zipfile
