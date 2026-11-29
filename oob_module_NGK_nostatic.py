@@ -28,6 +28,7 @@ from by_tool_oob_analysis import (
     has_eligible_by_tool_shift,
     normalize_by_tool_percentile_profile,
     percentile_at,
+    select_grouping_featured_tools,
 )
 # Excel 和圖片處理
 from openpyxl import Workbook
@@ -119,13 +120,16 @@ def get_violation_filter_labels():
     ]
 
 
-def configure_external_right_legend(fig, ax, item_count, legend_fontsize):
+def configure_external_right_legend(fig, ax, item_count, legend_fontsize, handles=None, labels=None):
     import math
 
     max_rows_per_column = 8
     ncol = max(1, math.ceil(max(item_count, 1) / max_rows_per_column))
     right_margin = max(0.50, 0.78 - 0.10 * (ncol - 1))
 
+    legend_kwargs = {}
+    if handles is not None and labels is not None:
+        legend_kwargs.update(handles=handles, labels=labels)
     ax.legend(
         loc='upper left',
         bbox_to_anchor=(1.06, 1.0),
@@ -134,7 +138,8 @@ def configure_external_right_legend(fig, ax, item_count, legend_fontsize):
         ncol=ncol,
         columnspacing=0.9,
         handletextpad=0.4,
-        frameon=False
+        frameon=False,
+        **legend_kwargs,
     )
     fig.subplots_adjust(left=0.06, right=right_margin, top=0.82, bottom=0.28)
 
@@ -3564,7 +3569,7 @@ def plot_spc_by_tool_color(
     except Exception:
         tool_shift_info = {}
 
-    unique_tools = sorted(df['Matching'].unique())
+    unique_tools = sorted(df['Matching'].unique(), key=lambda value: str(value))
     tool_styles = build_by_tool_plot_styles(unique_tools)
     tool_color_map = {tool: tool_styles[str(tool)]['color'] for tool in unique_tools}
 
@@ -3665,29 +3670,33 @@ def plot_spc_by_tool_group(
     except Exception:
         tool_shift_info = {}
 
-    unique_tools = sorted(df['Matching'].unique())
-    tool_styles = build_by_tool_plot_styles(unique_tools)
-    tool_color_map = {tool: tool_styles[str(tool)]['color'] for tool in unique_tools}
+    unique_tools = sorted(df['Matching'].unique(), key=lambda value: str(value))
+    featured_tools, other_tools, alarm_tools = select_grouping_featured_tools(
+        df, tool_shift_info, max_colored=10,
+    )
+    featured_set = set(featured_tools)
+    other_set = set(other_tools)
+    tool_styles = build_by_tool_plot_styles(featured_tools)
+    tool_color_map = {
+        tool: tool_styles[str(tool)]['color'] if str(tool) in featured_set else '#9CA3AF'
+        for tool in unique_tools
+    }
     weekly_start = pd.to_datetime(weekly_start_date) if weekly_start_date is not None else None
     weekly_end = pd.to_datetime(weekly_end_date) if weekly_end_date is not None else None
     has_period_separator = False
 
     artists = []
+    featured_handles = {}
     for i, tool in enumerate(unique_tools):
         subset = df[df['Matching'] == tool]
         tool_info = tool_shift_info.get(str(tool), {})
-        tool_k = pd.to_numeric(pd.Series([tool_info.get('k')]), errors='coerce').iloc[0]
         is_shift_tool = tool_info.get('highlight', False)
         if isinstance(is_shift_tool, str):
             is_shift_tool = is_shift_tool.strip().lower() in {'true', '1', 'yes', 'highlight'}
         else:
             is_shift_tool = bool(is_shift_tool)
-        show_shift_marker = (
-            is_shift_tool
-            and pd.notna(tool_k)
-            and np.isfinite(tool_k)
-            and float(tool_k) > 2.0
-        )
+        show_shift_marker = is_shift_tool
+        is_featured = str(tool) in featured_set
 
         # Keep normal tools visually quiet.  Only tools that triggered the
         # by-tool shift rule receive a light-yellow group background.
@@ -3703,14 +3712,22 @@ def plot_spc_by_tool_group(
         # threshold.  Labels for normal tools remain just the tool name.
         if show_shift_marker:
             tool_label = format_by_tool_shift_label(str(tool), tool_info)
-        else:
+        elif is_featured:
             tool_label = str(tool)
-        alpha = by_tool_plot_alpha(tool_info, shift_comparison_active)
+        else:
+            tool_label = '_nolegend_'
+        alpha = by_tool_plot_alpha(tool_info, shift_comparison_active) if is_featured else 0.22
+        marker = tool_styles[str(tool)]['marker'] if is_featured else 'o'
         ln, = ax.plot(
-            subset.index, subset['point_val'], marker=tool_styles[str(tool)]['marker'], markersize=5,
-            color=tool_color_map[tool], label=tool_label, alpha=alpha, zorder=3
+            subset.index, subset['point_val'], marker=marker,
+            markersize=5 if is_featured else 3.5,
+            linewidth=1.5 if is_featured else 0.8,
+            color=tool_color_map[tool], label=tool_label, alpha=alpha,
+            zorder=3 if is_featured else 1.5,
         )
         artists.append(ln)
+        if is_featured:
+            featured_handles[str(tool)] = ln
         if i > 0:
             ax.axvline(x=subset.index.min() - 0.5, color='gray', linestyle=':', alpha=0.4, zorder=1)
         if weekly_start is not None:
@@ -3729,6 +3746,13 @@ def plot_spc_by_tool_group(
                     zorder=2,
                 )
                 has_period_separator = True
+    others_handle = None
+    if other_set:
+        others_handle, = ax.plot(
+            [], [], color='#9CA3AF', marker='o', markersize=4,
+            linewidth=1, alpha=0.55, label=f'Others ({len(other_set)} tools)',
+        )
+
     if len(display_ooc_indices) > 0:
         ax.plot(display_ooc_indices, df['point_val'].iloc[display_ooc_indices], 'ro', markersize=5, linestyle='None', zorder=4)
 
@@ -3742,10 +3766,21 @@ def plot_spc_by_tool_group(
     unified_title = get_unified_title(chart_info)
     ax.set_title(f"{unified_title}\nMachine Grouping Analysis", loc='left', fontsize=PLOT_STYLE['title'])
     
+    separator_handle = None
     if has_period_separator:
-        ax.plot([], [], color='#344CB7', linestyle='--', linewidth=1.4, label='BSL / Weekly')
+        separator_handle, = ax.plot([], [], color='#344CB7', linestyle='--', linewidth=1.4, label='BSL / Weekly')
+    legend_order = alarm_tools + [tool for tool in featured_tools if tool not in set(alarm_tools)]
+    legend_handles = [featured_handles[tool] for tool in legend_order if tool in featured_handles]
+    legend_labels = [handle.get_label() for handle in legend_handles]
+    if others_handle is not None:
+        legend_handles.append(others_handle)
+        legend_labels.append(others_handle.get_label())
+    if separator_handle is not None:
+        legend_handles.append(separator_handle)
+        legend_labels.append(separator_handle.get_label())
     configure_external_right_legend(
-        fig, ax, len(unique_tools) + int(has_period_separator), PLOT_STYLE['legend']
+        fig, ax, len(legend_handles), PLOT_STYLE['legend'],
+        handles=legend_handles, labels=legend_labels,
     )
     ax.hlines([chart_info['UCL'], chart_info['Target'], chart_info['LCL']], 
               -0.5, len(df), colors=['#E83F6F', '#087E8B', '#E83F6F'], linestyles='--', alpha=0.5)

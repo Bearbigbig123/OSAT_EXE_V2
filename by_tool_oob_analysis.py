@@ -257,6 +257,38 @@ def by_tool_plot_alpha(tool_info: Mapping[str, Any] | None, has_shift_details: b
     return 0.45 if has_shift_details else 0.8
 
 
+def select_grouping_featured_tools(
+    frame: pd.DataFrame,
+    tool_shift_info: Mapping[str, Mapping[str, Any]],
+    max_colored: int = 10,
+) -> tuple[list[str], list[str], list[str]]:
+    """Select alarm Tools first, then fill colored slots by displayed volume."""
+    if frame is None or frame.empty or "Matching" not in frame.columns:
+        return [], [], []
+
+    counts = frame["Matching"].astype(str).value_counts().to_dict()
+    tools = list(counts)
+
+    def is_alarm(tool: str) -> bool:
+        value = tool_shift_info.get(tool, {}).get("highlight", False)
+        if isinstance(value, str):
+            return value.strip().lower() in {"true", "1", "yes", "highlight"}
+        return bool(value)
+
+    alarms = sorted(
+        (tool for tool in tools if is_alarm(tool)),
+        key=lambda tool: (-counts[tool], tool),
+    )
+    normal = sorted(
+        (tool for tool in tools if not is_alarm(tool)),
+        key=lambda tool: (-counts[tool], tool),
+    )
+    normal_slots = max(0, int(max_colored) - len(alarms))
+    featured = alarms + normal[:normal_slots]
+    others = [tool for tool in normal if tool not in featured]
+    return featured, others, alarms
+
+
 def _values(frame: pd.DataFrame) -> np.ndarray:
     if frame is None or frame.empty or "point_val" not in frame.columns:
         return np.array([], dtype=float)

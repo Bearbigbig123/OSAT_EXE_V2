@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+import json
 from pathlib import Path
 
 import numpy as np
@@ -77,6 +78,34 @@ class OneSidedControlLimitTests(unittest.TestCase):
         self.assertNotIn("UCL", labels)
         self.assertIn("LCL", labels)
         self.assertNotIn("Target", labels)
+
+    def test_grouping_plot_collapses_more_than_ten_tools_into_others(self):
+        rows = []
+        details = []
+        for tool_index in range(12):
+            tool = f"Tool{tool_index:02d}"
+            for point_index in range(5):
+                rows.append({
+                    "point_time": pd.Timestamp("2026-11-01") + pd.Timedelta(days=point_index),
+                    "point_val": 100 + tool_index * 0.1 + point_index * 0.01,
+                    "Matching": tool,
+                })
+            details.append({
+                "tool": tool, "eligible": True, "highlight": tool == "Tool11",
+                "triggered_rules": ["P50_shift"] if tool == "Tool11" else [],
+                "p50_k": 3.2 if tool == "Tool11" else 0.2,
+                "k": 3.2 if tool == "Tool11" else 0.2,
+            })
+        chart = {
+            "group_name": "G", "chart_name": "C", "Characteristics": "Nominal",
+            "UCL": 105, "LCL": 95, "Target": 100,
+            "by_tool_median_shift_all_tools_json": json.dumps(details),
+        }
+        canvas = plot_spc_by_tool_group(pd.DataFrame(rows), chart)
+        legend_labels = [text.get_text() for text in canvas.figure.axes[0].get_legend().get_texts()]
+        self.assertEqual(len(legend_labels), 11)
+        self.assertTrue(legend_labels[0].startswith("Tool11 (P50 K=3.20)"))
+        self.assertEqual(legend_labels[-1], "Others (2 tools)")
 
 
 if __name__ == "__main__":

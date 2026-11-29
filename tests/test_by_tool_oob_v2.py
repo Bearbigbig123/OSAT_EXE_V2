@@ -16,6 +16,7 @@ from by_tool_oob_analysis import (
     format_by_tool_shift_label,
     has_eligible_by_tool_shift,
     normalize_by_tool_percentile_profile,
+    select_grouping_featured_tools,
 )
 
 
@@ -435,6 +436,32 @@ class CurrentByToolRuleTests(unittest.TestCase):
         self.assertEqual(len(colors), 30)
         self.assertEqual(len(set(colors)), 30)
         self.assertGreater(len({style["marker"] for style in styles.values()}), 1)
+
+    def test_grouping_featured_tools_include_alarm_then_fill_by_volume(self):
+        tools = []
+        for index in range(12):
+            tools.extend([f"Tool{index:02d}"] * (20 - index))
+        frame = pd.DataFrame({"Matching": tools})
+        info = {"Tool11": {"highlight": True}}
+
+        featured, others, alarms = select_grouping_featured_tools(frame, info, max_colored=10)
+
+        self.assertEqual(alarms, ["Tool11"])
+        self.assertEqual(featured[0], "Tool11")
+        self.assertEqual(len(featured), 10)
+        self.assertIn("Tool00", featured)
+        self.assertNotIn("Tool09", featured)
+        self.assertEqual(others, ["Tool09", "Tool10"])
+
+    def test_grouping_keeps_all_alarms_when_alarm_count_exceeds_ten(self):
+        frame = pd.DataFrame({"Matching": [f"Tool{i:02d}" for i in range(12)]})
+        info = {f"Tool{i:02d}": {"highlight": i < 11} for i in range(12)}
+
+        featured, others, alarms = select_grouping_featured_tools(frame, info, max_colored=10)
+
+        self.assertEqual(len(alarms), 11)
+        self.assertEqual(featured, alarms)
+        self.assertEqual(others, ["Tool11"])
 
     def test_non_alarm_tool_is_transparent(self):
         self.assertEqual(by_tool_plot_alpha({"highlight": True}, True), 0.95)
