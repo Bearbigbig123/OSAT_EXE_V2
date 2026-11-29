@@ -11,6 +11,7 @@ import sys
 from difflib import SequenceMatcher
 from translations import tr, get_translator
 from analysis_selection import clear_selected_analysis_rows, set_selected_analysis_rows
+from chart_limit_rules import missing_required_control_limits
 
 # ============================================================================
 # 1. Worker Thread (負責邏輯與資料檢查)
@@ -99,13 +100,17 @@ class DataValidatorWorker(QtCore.QThread):
             total_rows = len(df_info)
             
             # 檢查 Excel 必要欄位
-            required_cols = ['GroupName', 'ChartName', 'UCL', 'LCL', 'Target', 'USL', 'LSL', 'Characteristics']
+            required_cols = ['GroupName', 'ChartName', 'Characteristics']
             missing_cols = [col for col in required_cols if col not in df_info.columns]
             
             if missing_cols:
                 self.emit_log("Unable to Execute", "Excel Header", f"Missing columns: {missing_cols}", "Add missing columns to Excel.", source="Excel")
                 self.finished_check.emit(False)
                 return
+
+            for optional_limit in ('UCL', 'LCL', 'Target', 'USL', 'LSL'):
+                if optional_limit not in df_info.columns:
+                    df_info[optional_limit] = np.nan
 
             # 3. 逐行檢查
             for i, row in df_info.iterrows():
@@ -141,20 +146,27 @@ class DataValidatorWorker(QtCore.QThread):
                     has_error_in_row = True
                     excel_logic_error_count += 1
 
-                # B2. 檢查管制界限 (Target, UCL, LCL 必填)
-                if pd.isna(target) or pd.isna(ucl) or pd.isna(lcl):
-                    self.emit_log("Unable to Execute", f"Row {row_num} ({chart_id})", "Missing Target/UCL/LCL", f"Check Excel row {row_num}: Target, UCL, LCL are mandatory.", source="Excel", row_num=row_num)
+                # B2. Target is optional; Bigger needs LCL and Smaller needs UCL.
+                missing_limits = missing_required_control_limits(row)
+                if missing_limits:
+                    missing_text = "/".join(missing_limits)
+                    self.emit_log(
+                        "Unable to Execute", f"Row {row_num} ({chart_id})",
+                        f"Missing required control limit: {missing_text}",
+                        f"Check Excel row {row_num}: {missing_text} is required for {char_type or 'Nominal'}.",
+                        source="Excel", row_num=row_num,
+                    )
                     unable_count += 1
                     excel_logic_error_count += 1
                     has_error_in_row = True
                 else:
                     try:
                         # 檢查是否為數值（不檢查大小關係，留給 B4 統一檢查）
-                        float(target)
-                        float(ucl)
-                        float(lcl)
-                    except:
-                        self.emit_log("Unable to Execute", f"Row {row_num} ({chart_id})", "Non-numeric Control Limits", f"Check Excel row {row_num}: Control limits must be numeric.", source="Excel", row_num=row_num)
+                        for value in (target, ucl, lcl):
+                            if pd.notna(value):
+                                float(value)
+                    except (TypeError, ValueError):
+                        self.emit_log("Unable to Execute", f"Row {row_num} ({chart_id})", "Non-numeric Control Limits", f"Check Excel row {row_num}: supplied Target/control limits must be numeric.", source="Excel", row_num=row_num)
                         unable_count += 1
                         excel_logic_error_count += 1
                         has_error_in_row = True

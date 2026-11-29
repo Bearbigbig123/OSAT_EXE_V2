@@ -1,6 +1,7 @@
 import pandas as pd
 import numpy as np
 import os
+from chart_limit_rules import chart_limits_for_plot, missing_required_control_limits
 
 # === 設定 matplotlib 後端，確保打包環境下的兼容性 ===
 import matplotlib
@@ -1921,18 +1922,24 @@ class CLTightenCalculator:
             if 'tsmc_lcl' not in df_charts.columns:
                 df_charts['tsmc_lcl'] = np.nan
                 
-            # Target, UCL, LCL 為必須欄位
-            required_columns = ['Target', 'UCL', 'LCL']
+            # Keep the standard columns, but allow blank Target and the
+            # non-applicable side of a one-sided chart.
+            for optional_limit in ('Target', 'UCL', 'LCL'):
+                if optional_limit not in df_charts.columns:
+                    df_charts[optional_limit] = np.nan
+            required_columns = ['Characteristics']
             for col in required_columns:
                 if col not in df_charts.columns:
                     raise ValueError(f"缺少必須欄位: '{col}'")
                     
-            # 檢查必須欄位是否有數值
-            for col in required_columns:
-                if df_charts[col].isna().any():
-                    missing_rows = df_charts[df_charts[col].isna()].index.tolist()
-                    raise ValueError(f"必須欄位 '{col}' 在第 {missing_rows} 行有缺失值")
-                
+            invalid_rows = []
+            for row_index, row in df_charts.iterrows():
+                missing = missing_required_control_limits(row)
+                if missing:
+                    invalid_rows.append(f"row {row_index + 2}: {'/'.join(missing)}")
+            if invalid_rows:
+                raise ValueError("Missing required one-sided control limits: " + "; ".join(invalid_rows))
+
             return df_charts
         except Exception as e:
             print(f"Error loading chart information from {filepath}: {e}")
@@ -2011,6 +2018,9 @@ class CLTightenCalculator:
         if len(valid_data) == 0:
             print(f"    [Warning] chart_data 沒有有效的數據點，無法繪製圖表")
             return None
+
+        # Supply the non-applicable side only for rendering one-sided charts.
+        chart_info = chart_limits_for_plot(chart_info, valid_data)
 
         os.makedirs(output_dir, exist_ok=True)
 
@@ -2126,7 +2136,7 @@ class CLTightenCalculator:
 
         # 各種管制線
         # 判斷 Target 是否距離 Suggest 管制線太遠（避免影響圖表 scale）
-        show_target = True
+        show_target = pd.notna(chart_info.get('Target'))
         if "Hard Rule" not in pattern and not np.isnan(suggest_ucl) and not np.isnan(suggest_lcl):
             target_val = chart_info['Target']
             sug_range = suggest_ucl - suggest_lcl

@@ -15,6 +15,7 @@ from CL_limit_class import CLTightenCalculator
 # Translation System
 from translations import TranslationManager, get_translator, tr
 from analysis_selection import filter_chart_info_for_analysis, get_selected_analysis_rows, warn_if_no_analysis_selection
+from chart_limit_rules import chart_limits_for_plot
 from by_tool_oob_analysis import (
     build_by_tool_plot_styles,
     by_tool_plot_alpha,
@@ -866,12 +867,16 @@ def load_chart_information(raw_data_file):
     all_charts_info = pd.read_excel(raw_data_file, sheet_name='Chart', engine='openpyxl')
     
     # 必須欄位（不含 CHART_CREATE_TIME）
-    required_columns = ['GroupName', 'ChartName', 'Material_no', 'USL', 'LSL', 'UCL', 'LCL', 'Target', 'ChartID', 'Characteristics']
+    required_columns = ['GroupName', 'ChartName', 'Material_no', 'ChartID', 'Characteristics']
     for col in required_columns:
         if col not in all_charts_info.columns:
             raise KeyError(f"欄位 '{col}' 不存在於圖表信息中")
     
     # 標準化 Characteristics 欄位（不分大小寫）
+    for optional_limit in ('USL', 'LSL', 'UCL', 'LCL', 'Target'):
+        if optional_limit not in all_charts_info.columns:
+            all_charts_info[optional_limit] = np.nan
+
     if 'Characteristics' in all_charts_info.columns:
         all_charts_info['Characteristics'] = all_charts_info['Characteristics'].apply(normalize_characteristic)
         print(f"  已標準化 {len(all_charts_info)} 筆圖表的 Characteristics 欄位")
@@ -2956,6 +2961,7 @@ def calculate_cpk(raw_df, chart_info):
 
     return {'Cpk': cpk}
 def plot_spc_chart(raw_df, chart_info, weekly_start_date, weekly_end_date, debug=False):
+    chart_info = chart_limits_for_plot(chart_info, raw_df.get('point_val', []))
     import os
     import numpy as np
     import matplotlib.pyplot as plt
@@ -2981,13 +2987,7 @@ def plot_spc_chart(raw_df, chart_info, weekly_start_date, weekly_end_date, debug
     x_values = np.arange(points_num)
 
     # === 控制線 ===
-    plt.hlines(chart_info['UCL'], -0.8, points_num + 2, colors='#E83F6F', linestyles='--', linewidth=1)
-    plt.hlines(chart_info['Target'], -0.8, points_num + 2, colors='#087E8B', linestyles='--', linewidth=1)
-    plt.hlines(chart_info['LCL'], -0.8, points_num + 2, colors='#E83F6F', linestyles='--', linewidth=1)
-
-    plt.text(x=points_num + 2, y=chart_info['UCL'], s='UCL', va='center', ha='left', fontsize=10, color='#E83F6F')
-    plt.text(x=points_num + 2, y=chart_info['Target'], s='Target', va='center', ha='left', fontsize=10, color='#087E8B')
-    plt.text(x=points_num + 2, y=chart_info['LCL'], s='LCL', va='center', ha='left', fontsize=10, color='#E83F6F')
+    add_pyplot_control_lines(points_num, chart_info)
 
     # === 畫數據線 ===
     plt.plot(x_values, raw_df['point_val'], color='#5863F8', marker='o', linestyle='-')
@@ -3077,6 +3077,17 @@ def add_right_cl_labels(ax, chart_info, x_pos=None, ha='left'):
             ax.text(x_pos, y_val, text, va='center', ha=ha,
                     fontsize=7, color=color, fontweight='bold',
                     transform=ax.get_yaxis_transform())
+
+
+def add_pyplot_control_lines(points_num, chart_info):
+    for key, color in (("UCL", "#E83F6F"), ("Target", "#087E8B"), ("LCL", "#E83F6F")):
+        value = chart_info.get(key)
+        if pd.notna(value):
+            plt.hlines(value, -0.8, points_num + 2, colors=color, linestyles='--', linewidth=1)
+            plt.text(
+                x=points_num + 2, y=value, s=key, va='center', ha='left',
+                fontsize=10, color=color,
+            )
 
 
 def add_corner_cl_labels(ax, chart_info, x_pos=0.985, y_start=0.98, y_step=0.08):
@@ -3264,6 +3275,7 @@ def add_spc_background_zones(ax, df, weekly_start_date, weekly_end_date):
 
 
 def plot_spc_chart_interactive(raw_df, chart_info, weekly_start_date, weekly_end_date, record_results=None, debug=False, use_batch_id_labels=False, oob_info="N/A"):
+    chart_info = chart_limits_for_plot(chart_info, raw_df.get('point_val', []))
     """
     建立互動式 SPC 圖表，返回 FigureCanvas 而不是儲存圖片
     支援滑鼠懸停 tooltip 顯示時間、數值、WE rule 資訊、Record High/Low 資訊
@@ -3507,6 +3519,7 @@ def plot_spc_by_tool_color(
     oob_info="N/A",
     figure_size=(13, 2.5)
 ):
+    chart_info = chart_limits_for_plot(chart_info, raw_df.get('point_val', []))
     import pandas as pd
     from matplotlib.figure import Figure
 
@@ -3607,6 +3620,7 @@ def plot_spc_by_tool_group(
     oob_info="N/A",
     figure_size=(13, 2.5)
 ):
+    chart_info = chart_limits_for_plot(chart_info, raw_df.get('point_val', []))
     import pandas as pd
     from matplotlib.figure import Figure
 
@@ -3751,6 +3765,7 @@ def plot_spc_by_tool_group(
 
 
 def plot_weekly_spc_chart(raw_df, chart_info, weekly_start_date, weekly_end_date, debug=False):
+    chart_info = chart_limits_for_plot(chart_info, raw_df.get('point_val', []))
     import os
     import numpy as np
     import matplotlib.pyplot as plt
@@ -3794,12 +3809,7 @@ def plot_weekly_spc_chart(raw_df, chart_info, weekly_start_date, weekly_end_date
     plt.title(title, loc='left', fontsize=12)
 
     # 繪製控制線（使用 weekly 範圍作為長度參考）
-    plt.hlines(chart_info['UCL'], -0.8, points_num + 2, colors='#E83F6F', linestyles='--', linewidth=1)
-    plt.hlines(chart_info['Target'], -0.8, points_num + 2, colors='#087E8B', linestyles='--', linewidth=1)
-    plt.hlines(chart_info['LCL'], -0.8, points_num + 2, colors='#E83F6F', linestyles='--', linewidth=1)
-    plt.text(x=points_num + 2, y=chart_info['UCL'], s='UCL', va='center', ha='left', fontsize=10, color='#E83F6F')
-    plt.text(x=points_num + 2, y=chart_info['Target'], s='Target', va='center', ha='left', fontsize=10, color='#087E8B')
-    plt.text(x=points_num + 2, y=chart_info['LCL'], s='LCL', va='center', ha='left', fontsize=10, color='#E83F6F')
+    add_pyplot_control_lines(points_num, chart_info)
 
     # 畫 weekly 的折線（x 軸使用 0..N-1）
     plt.plot(x_values, df_weekly['point_val'].values, color='#5863F8', marker='o', linestyle='-')
@@ -3866,6 +3876,7 @@ def plot_weekly_spc_chart(raw_df, chart_info, weekly_start_date, weekly_end_date
 
 
 def plot_weekly_spc_chart_interactive(raw_df, chart_info, weekly_start_date, weekly_end_date, record_results=None, debug=False, use_batch_id_labels=False, oob_info="N/A"):
+    chart_info = chart_limits_for_plot(chart_info, raw_df.get('point_val', []))
     """
     建立互動式 Weekly SPC 圖表，返回 FigureCanvas 而不是儲存圖片
     支援滑鼠懸停 tooltip 顯示時間、數值、WE rule 資訊
