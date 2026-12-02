@@ -7,6 +7,41 @@ from typing import Any, Mapping
 import pandas as pd
 
 
+PARTICLE_SMALLER_MIN_DENOMINATOR = 2.0
+
+
+def is_particle_smaller_chart(chart_name: Any, characteristic: Any) -> bool:
+    """Return whether the Particle/PAR Smaller denominator floor applies."""
+    chart_text = str(chart_name or "").lower()
+    is_particle_chart = any(token in chart_text for token in ("par", "particle"))
+    return str(characteristic or "").strip().lower() == "smaller" and is_particle_chart
+
+
+def particle_smaller_denominator(value: Any, chart_name: Any, characteristic: Any) -> Any:
+    """Apply the shared minimum denominator for Particle/PAR Smaller charts."""
+    try:
+        denominator = float(value)
+    except (TypeError, ValueError):
+        return value
+    if is_particle_smaller_chart(chart_name, characteristic):
+        return max(denominator, PARTICLE_SMALLER_MIN_DENOMINATOR)
+    return denominator
+
+
+def suppress_particle_smaller_single_high_shift(
+    values: Any, chart_name: Any, characteristic: Any,
+) -> bool:
+    """Suppress a PAR/Particle Smaller shift caused by one isolated high level."""
+    if not is_particle_smaller_chart(chart_name, characteristic):
+        return False
+    numeric = pd.to_numeric(pd.Series(values), errors="coerce").dropna()
+    counts = numeric.value_counts()
+    if len(counts) != 2:
+        return False
+    high_value = numeric.max()
+    return int(counts.get(high_value, 0)) == 1
+
+
 def normalized_characteristic(value: Any) -> str:
     name = str(value or "Nominal").strip().title()
     return "Smaller" if name == "Sigma" else name

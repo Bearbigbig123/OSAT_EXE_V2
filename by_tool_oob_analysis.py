@@ -11,10 +11,13 @@ import json
 import colorsys
 import copy
 import inspect
+import math
 from typing import Any, Callable, Iterable, Mapping
 
 import numpy as np
 import pandas as pd
+
+from chart_limit_rules import suppress_particle_smaller_single_high_shift
 
 
 NEW_WEEKLY_MIN = 5
@@ -22,7 +25,7 @@ NEW_BASELINE_MIN = 10
 BY_TOOL_K_THRESHOLD = 2.0
 WHOLE_BASELINE_K_MAX = 5.0
 PERCENTILES = ("P95", "P50", "P05")
-PROFILE_VERSION = 1
+PROFILE_VERSION = 2
 MIN_BY_TOOL_PLOT_COMPARISON_TOOLS = 2
 KShiftCalculator = Callable[..., Any]
 
@@ -32,17 +35,17 @@ CURRENT_BY_TOOL_PERCENTILE_PROFILE = {
     "characteristics": {
         "Nominal": {
             "P95": {"weekly": 95, "k_base": 95, "own_enabled": True, "own_low": 5, "own_high": 95, "peer_low": 5, "peer_high": 95},
-            "P50": {"weekly": 50, "k_base": 50, "own_enabled": True, "own_low": 25, "own_high": 75, "peer_low": 5, "peer_high": 95},
+            "P50": {"weekly": 50, "k_base": 50, "own_enabled": True, "own_low": 5, "own_high": 95, "peer_low": 5, "peer_high": 95},
             "P05": {"weekly": 5, "k_base": 5, "own_enabled": True, "own_low": 5, "own_high": 95, "peer_low": 5, "peer_high": 95},
         },
         "Bigger": {
             "P95": {"weekly": 95, "k_base": 95, "own_enabled": True, "own_low": 5, "own_high": 95, "peer_low": 5, "peer_high": 95},
-            "P50": {"weekly": 50, "k_base": 50, "own_enabled": True, "own_low": 25, "own_high": None, "peer_low": 5, "peer_high": 95},
+            "P50": {"weekly": 50, "k_base": 50, "own_enabled": True, "own_low": 5, "own_high": None, "peer_low": 5, "peer_high": 95},
             "P05": {"weekly": 5, "k_base": 5, "own_enabled": True, "own_low": 5, "own_high": 95, "peer_low": 5, "peer_high": 95},
         },
         "Smaller": {
             "P95": {"weekly": 95, "k_base": 95, "own_enabled": True, "own_low": 5, "own_high": 95, "peer_low": 5, "peer_high": 95},
-            "P50": {"weekly": 50, "k_base": 50, "own_enabled": True, "own_low": None, "own_high": 75, "peer_low": 5, "peer_high": 95},
+            "P50": {"weekly": 50, "k_base": 50, "own_enabled": True, "own_low": None, "own_high": 95, "peer_low": 5, "peer_high": 95},
             "P05": {"weekly": 5, "k_base": 5, "own_enabled": True, "own_low": 5, "own_high": 95, "peer_low": 5, "peer_high": 95},
         },
     },
@@ -289,6 +292,79 @@ def select_grouping_featured_tools(
     return featured, others, alarms
 
 
+def others_display_point_cap(
+    frame: pd.DataFrame,
+    featured_groups: Iterable[Any],
+    group_column: str,
+    multiplier: float = 1.5,
+) -> int:
+    """Return ceil(median featured group size * multiplier) for plot-only data."""
+    if frame is None or frame.empty or group_column not in frame.columns:
+        return 0
+    featured = {str(group) for group in featured_groups}
+    group_names = frame[group_column].astype(str)
+    counts = group_names[group_names.isin(featured)].value_counts()
+    if counts.empty:
+        counts = group_names.value_counts()
+    if counts.empty:
+        return 0
+    return max(1, int(math.ceil(float(counts.median()) * float(multiplier))))
+
+
+def evenly_sample_plot_rows(
+    frame: pd.DataFrame,
+    max_points: int,
+    time_column: str = "point_time",
+) -> pd.DataFrame:
+    """Return a deterministic time-even display sample, preserving endpoints."""
+    if frame is None:
+        return pd.DataFrame()
+    if frame.empty or max_points <= 0:
+        return frame.iloc[0:0].copy()
+    ordered = frame.sort_values(time_column, kind="stable") if time_column in frame.columns else frame.copy()
+    if len(ordered) <= max_points:
+        return ordered.copy()
+    positions = np.linspace(0, len(ordered) - 1, num=max_points, dtype=int)
+    return ordered.iloc[positions].copy()
+
+
+def sample_grouped_others_for_plot(
+    frame: pd.DataFrame,
+    other_groups: Iterable[Any],
+    max_points: int,
+    group_column: str,
+    time_column: str = "point_time",
+) -> pd.DataFrame:
+    """Share one total display budget across Others while favoring group coverage."""
+    if frame is None:
+        return pd.DataFrame()
+    if frame.empty or group_column not in frame.columns or max_points <= 0:
+        return frame.iloc[0:0].copy()
+    requested = [str(group) for group in other_groups]
+    group_names = frame[group_column].astype(str)
+    available = [group for group in requested if (group_names == group).any()]
+    allocations = {group: 0 for group in available}
+    remaining = min(int(max_points), int(group_names.isin(available).sum()))
+    while remaining > 0:
+        progressed = False
+        for group in available:
+            group_count = int((group_names == group).sum())
+            if allocations[group] < group_count and remaining > 0:
+                allocations[group] += 1
+                remaining -= 1
+                progressed = True
+        if not progressed:
+            break
+    samples = [
+        evenly_sample_plot_rows(
+            frame.loc[group_names == group], allocations[group], time_column,
+        )
+        for group in available
+        if allocations[group] > 0
+    ]
+    return pd.concat(samples, axis=0) if samples else frame.iloc[0:0].copy()
+
+
 def _values(frame: pd.DataFrame) -> np.ndarray:
     if frame is None or frame.empty or "point_val" not in frame.columns:
         return np.array([], dtype=float)
@@ -429,12 +505,19 @@ def call_production_kshift(
     kwargs = {"k_threshold": k_threshold}
     try:
         signature = inspect.signature(kshift_calculator)
+        accepts_chart_name = (
+            "chart_name" in signature.parameters
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in signature.parameters.values())
+        )
         accepts_profile = (
             "rule_profile" in signature.parameters
             or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in signature.parameters.values())
         )
     except (TypeError, ValueError):
+        accepts_chart_name = False
         accepts_profile = False
+    if accepts_chart_name:
+        kwargs["chart_name"] = chart_info.get("chart_name", chart_info.get("ChartName"))
     if accepts_profile:
         kwargs["rule_profile"] = characteristic_profile(
             chart_info.get("by_tool_percentile_profile"),
@@ -664,6 +747,14 @@ def evaluate_tool_new_rule(
         k_threshold=k_threshold, peer_bypass_k=peer_bypass_k,
         use_peer_gate=use_peer_gate,
     )
+    single_high_suppressed = suppress_particle_smaller_single_high_shift(
+        weekly_values,
+        chart_info.get("chart_name", chart_info.get("ChartName")),
+        chart_info.get("Characteristics"),
+    )
+    if single_high_suppressed:
+        for percentile in PERCENTILES:
+            final[f"{percentile}_shift"] = "NO_HIGHLIGHT"
     triggered = []
     for percentile in PERCENTILES:
         shift_key = f"{percentile}_shift"
@@ -688,6 +779,10 @@ def evaluate_tool_new_rule(
             )
         elif current_result is not None and current_result.get(shift_key) != "HIGHLIGHT":
             row[f"{percentile} No Alarm Reason"] = "Rolling 後通過，但原始 Weekly 3~4 點未通過確認"
+        elif single_high_suppressed:
+            row[f"{percentile} No Alarm Reason"] = (
+                "PAR/Particle Smaller Weekly has two values and only one high point"
+            )
         elif use_peer_gate:
             row[f"{percentile} No Alarm Reason"] = explain_peer_no_alarm(
                 percentile, rolled_result, weekly_pct[percentile],

@@ -7,7 +7,12 @@ import pickle
 # Translation System
 from translations import get_translator, tr
 from analysis_selection import filter_chart_info_for_analysis, warn_if_no_analysis_selection
-from by_tool_oob_analysis import build_by_tool_plot_styles
+from by_tool_oob_analysis import (
+    build_by_tool_plot_styles,
+    evenly_sample_plot_rows,
+    others_display_point_cap,
+)
+from chart_limit_rules import particle_smaller_denominator
 
 
 TOOL_OUTLIER_SIGMA = 2.5
@@ -16,15 +21,7 @@ TOOL_MATCHING_MIN_POINTS = 5
 
 def tool_matching_sigma_denominator(sigma, chart_name, characteristic):
     """Apply the minimum denominator for Smaller particle/PAR charts."""
-    try:
-        value = float(sigma)
-    except (TypeError, ValueError):
-        return sigma
-    chart_text = str(chart_name or "").lower()
-    is_particle_chart = any(token in chart_text for token in ("par", "particle"))
-    if str(characteristic or "").strip().lower() == "smaller" and is_particle_chart:
-        return max(value, 3.0)
-    return value
+    return particle_smaller_denominator(sigma, chart_name, characteristic)
 
 
 def normalize_matching_groups(df, group_column="matching_group"):
@@ -1230,9 +1227,16 @@ class ToolMatchingWidget(QtWidgets.QWidget):
         group_positions = []
         group_ranges = {}
         if other_groups:
-            other_width = max(len(subdf[subdf["matching_group"] == mg]) for mg in other_groups)
+            others_cap = others_display_point_cap(subdf, unique_groups, "matching_group")
+            sampled_other_data = {
+                mg: evenly_sample_plot_rows(
+                    subdf[subdf["matching_group"] == mg], others_cap,
+                )
+                for mg in other_groups
+            }
+            other_width = max(len(group_data) for group_data in sampled_other_data.values())
             for mg in other_groups:
-                group_data = subdf[subdf["matching_group"] == mg].sort_values("point_time")
+                group_data = sampled_other_data[mg].sort_values("point_time")
                 x_vals = np.arange(x_position, x_position + len(group_data))
                 scatter_ax.scatter(x_vals, group_data["point_val"].values, color="#9CA3AF",
                                    marker='o', alpha=0.18, s=24, zorder=1)

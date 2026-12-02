@@ -15,7 +15,12 @@ from CL_limit_class import CLTightenCalculator
 # Translation System
 from translations import TranslationManager, get_translator, tr
 from analysis_selection import filter_chart_info_for_analysis, get_selected_analysis_rows, warn_if_no_analysis_selection
-from chart_limit_rules import chart_limits_for_plot
+from chart_limit_rules import (
+    PARTICLE_SMALLER_MIN_DENOMINATOR,
+    chart_limits_for_plot,
+    is_particle_smaller_chart,
+    suppress_particle_smaller_single_high_shift,
+)
 from by_tool_oob_analysis import (
     build_by_tool_plot_styles,
     by_tool_plot_alpha,
@@ -27,7 +32,9 @@ from by_tool_oob_analysis import (
     format_by_tool_shift_label,
     has_eligible_by_tool_shift,
     normalize_by_tool_percentile_profile,
+    others_display_point_cap,
     percentile_at,
+    sample_grouped_others_for_plot,
     select_grouping_featured_tools,
 )
 # Excel 和圖片處理
@@ -1420,7 +1427,7 @@ def safe_division(numerator, denominator, epsilon=1e-9):
 
 
 def kshift_sigma_ratio_calculator(base, data, characteristic, resolution, ucl, lcl,
-                                  k_threshold=1.67, rule_profile=None):
+                                  k_threshold=1.67, rule_profile=None, chart_name=None):
     print = oob_calc_print
     """
     計算 K-shift 和 Sigma 比例相關指標，並判斷高亮狀態。
@@ -1451,6 +1458,8 @@ def kshift_sigma_ratio_calculator(base, data, characteristic, resolution, ucl, l
 
     data_values = data['values']
     base_values = base['values']
+    if chart_name is None:
+        chart_name = base.get('chart_name', data.get('chart_name'))
     active_profile = rule_profile or characteristic_profile(None, characteristic)
 
     def add_requested_percentiles(stats, values, fields):
@@ -1617,6 +1626,18 @@ def kshift_sigma_ratio_calculator(base, data, characteristic, resolution, ucl, l
         if characteristic_name == 'Sigma':
             characteristic_name = 'Smaller'
 
+        denominator_floor = (
+            PARTICLE_SMALLER_MIN_DENOMINATOR
+            if is_particle_smaller_chart(chart_name, characteristic)
+            else None
+        )
+
+        def denominator_max(*values):
+            candidates = list(values)
+            if denominator_floor is not None:
+                candidates.append(denominator_floor)
+            return np.round(np.max(candidates), 8)
+
         # For one-sided characteristics, use the side the customer can provide
         # as the common limit-derived scale for all three K denominators.
         one_sided_limit_scale = np.nan
@@ -1630,9 +1651,9 @@ def kshift_sigma_ratio_calculator(base, data, characteristic, resolution, ucl, l
             )
 
         if not np.isnan(one_sided_limit_scale):
-            p95k_deno = np.round(np.max([p95k_percentile, one_sided_limit_scale]), 8)
-            p50k_deno = np.round(np.max([p50k_percentile, one_sided_limit_scale]), 8)
-            p05k_deno = np.round(np.max([p05k_percentile, one_sided_limit_scale]), 8)
+            p95k_deno = denominator_max(p95k_percentile, one_sided_limit_scale)
+            p50k_deno = denominator_max(p50k_percentile, one_sided_limit_scale)
+            p05k_deno = denominator_max(p05k_percentile, one_sided_limit_scale)
             print(
                 f"  kshift: {characteristic_name} one-sided limit scale="
                 f"{one_sided_limit_scale}; P95={p95k_deno}, "
@@ -1640,10 +1661,10 @@ def kshift_sigma_ratio_calculator(base, data, characteristic, resolution, ucl, l
             )
         elif ucl_valid:
             p95k_ucl = safe_division(ucl - base_percentiles.get('P50', np.nan), 6)
-            p95k_deno = np.round(np.max([p95k_percentile, p95k_ucl]), 8)
+            p95k_deno = denominator_max(p95k_percentile, p95k_ucl)
             print(f"  kshift: P95 分母使用 max(百分位數={p95k_percentile}, UCL計算={p95k_ucl}) = {p95k_deno}")
         else:
-            p95k_deno = np.round(p95k_percentile, 8)
+            p95k_deno = denominator_max(p95k_percentile)
             print(f"  kshift: UCL 無效，P95 分母直接使用百分位數 = {p95k_deno}")
         
         # P50 分母計算：需要 UCL 和 LCL
@@ -1651,10 +1672,10 @@ def kshift_sigma_ratio_calculator(base, data, characteristic, resolution, ucl, l
             pass
         elif ucl_valid and lcl_valid:
             p50k_ucl_lcl = safe_division(ucl - lcl, 12)
-            p50k_deno = np.round(np.max([p50k_percentile, p50k_ucl_lcl]), 8)
+            p50k_deno = denominator_max(p50k_percentile, p50k_ucl_lcl)
             print(f"  kshift: P50 分母使用 max(百分位數={p50k_percentile}, UCL-LCL計算={p50k_ucl_lcl}) = {p50k_deno}")
         else:
-            p50k_deno = np.round(p50k_percentile, 8)
+            p50k_deno = denominator_max(p50k_percentile)
             print(f"  kshift: UCL/LCL 無效，P50 分母直接使用百分位數 = {p50k_deno}")
         
         # P05 分母計算：需要 LCL
@@ -1662,10 +1683,10 @@ def kshift_sigma_ratio_calculator(base, data, characteristic, resolution, ucl, l
             pass
         elif lcl_valid:
             p05k_lcl = safe_division(base_percentiles.get('P50', np.nan) - lcl, 6)
-            p05k_deno = np.round(np.max([p05k_percentile, p05k_lcl]), 8)
+            p05k_deno = denominator_max(p05k_percentile, p05k_lcl)
             print(f"  kshift: P05 分母使用 max(百分位數={p05k_percentile}, LCL計算={p05k_lcl}) = {p05k_deno}")
         else:
-            p05k_deno = np.round(p05k_percentile, 8)
+            p05k_deno = denominator_max(p05k_percentile)
             print(f"  kshift: LCL 無效，P05 分母直接使用百分位數 = {p05k_deno}")
 
         # YC edit：分母為 0 時的處理邏輯
@@ -1783,6 +1804,13 @@ def kshift_sigma_ratio_calculator(base, data, characteristic, resolution, ucl, l
     results['P95_shift'] = 'HIGHLIGHT' if current_highlight_conditions.get('P95_shift') == 'HIGHLIGHT' and (rolled_data is None or rolling_highlight_conditions.get('P95_shift') == 'HIGHLIGHT') else 'NO_HIGHLIGHT'
     results['P50_shift'] = 'HIGHLIGHT' if current_highlight_conditions.get('P50_shift') == 'HIGHLIGHT' and (rolled_data is None or rolling_highlight_conditions.get('P50_shift') == 'HIGHLIGHT') else 'NO_HIGHLIGHT'
     results['P05_shift'] = 'HIGHLIGHT' if current_highlight_conditions.get('P05_shift') == 'HIGHLIGHT' and (rolled_data is None or rolling_highlight_conditions.get('P05_shift') == 'HIGHLIGHT') else 'NO_HIGHLIGHT'
+
+    if suppress_particle_smaller_single_high_shift(
+        data_values, chart_name, characteristic,
+    ):
+        results['P95_shift'] = 'NO_HIGHLIGHT'
+        results['P50_shift'] = 'NO_HIGHLIGHT'
+        results['P05_shift'] = 'NO_HIGHLIGHT'
 
     print(f"  kshift: 最終 shift 結果: P95={results['P95_shift']}, P50={results['P50_shift']}, P05={results['P05_shift']}")
     print("--- 退出 kshift_sigma_ratio_calculator 函數 ---")
@@ -2072,7 +2100,8 @@ def discrete_oob_calculator(base_data, weekly_data, chart_info, raw_df=None,
             chart_info.get('Characteristics'), 
             chart_info.get('Resolution'), 
             chart_info.get('UCL'), 
-            chart_info.get('LCL')
+            chart_info.get('LCL'),
+            chart_name=chart_info.get('chart_name', chart_info.get('ChartName')),
         )
         results['HL_P95_shift'] = kshift_results.get('P95_shift', 'NO_HIGHLIGHT')
         results['HL_P50_shift'] = kshift_results.get('P50_shift', 'NO_HIGHLIGHT')
@@ -2261,7 +2290,8 @@ def discrete_trending_calculator(raw_df, weekly_start_date, weekly_end_date, bas
     return 'NO_HIGHLIGHT'
 
 
-def discrete_kshift_calculator(base_data, weekly_data, characteristic, resolution, ucl, lcl):
+def discrete_kshift_calculator(base_data, weekly_data, characteristic, resolution, ucl, lcl,
+                               chart_name=None):
     print = oob_calc_print
     """
     離散型數據的 K-shift 計算，加入 capping rule
@@ -2274,7 +2304,8 @@ def discrete_kshift_calculator(base_data, weekly_data, characteristic, resolutio
     
     # 先使用原本的 kshift_sigma_ratio_calculator 獲取結果
     kshift_results = kshift_sigma_ratio_calculator(
-        base_data, weekly_data, characteristic, resolution, ucl, lcl
+        base_data, weekly_data, characteristic, resolution, ucl, lcl,
+        chart_name=chart_name,
     )
     
     weekly_cnt = weekly_data['cnt']
@@ -2688,7 +2719,15 @@ def process_single_chart(chart_info, raw_df, initial_baseline_start_date, baseli
         # 傳入使用實際基線範圍計算出的 baseline_data_dict
         # kshift_sigma_ratio_calculator 需要處理 sigma=0 或其他分母為 0 的情況 (已在 safe_division 中處理)
         if not baseline_insufficient and not baseline_empty:
-            kshift_results = kshift_sigma_ratio_calculator(baseline_data_dict, weekly_data_dict, chart_info.get('Characteristics'), chart_info.get('Resolution'), chart_info.get('UCL'), chart_info.get('LCL')) # 使用 .get 防止 key 錯誤
+            kshift_results = kshift_sigma_ratio_calculator(
+                baseline_data_dict,
+                weekly_data_dict,
+                chart_info.get('Characteristics'),
+                chart_info.get('Resolution'),
+                chart_info.get('UCL'),
+                chart_info.get('LCL'),
+                chart_name=chart_info.get('chart_name', chart_info.get('ChartName')),
+            )
         else:
             kshift_results = {'P95_shift': 'NO_HIGHLIGHT', 'P50_shift': 'NO_HIGHLIGHT', 'P05_shift': 'NO_HIGHLIGHT'}
 
@@ -3664,10 +3703,18 @@ def plot_spc_by_tool_group(
     featured_tools, other_tools, alarm_tools = select_grouping_featured_tools(
         df, tool_shift_info, max_colored=10,
     )
+    others_cap = others_display_point_cap(df, featured_tools, "Matching")
+    sampled_others = sample_grouped_others_for_plot(
+        df, other_tools, others_cap, "Matching",
+    )
+    featured_frame = df[df["Matching"].isin(featured_tools)].copy()
+    df = pd.concat([sampled_others, featured_frame], ignore_index=True)
+    sampled_other_set = set(sampled_others["Matching"].astype(str))
+    displayed_other_tools = [tool for tool in other_tools if tool in sampled_other_set]
     # Treat every non-featured Tool as one visual Others block.  Reordering
     # before assigning x positions prevents gray Tools from being scattered
     # between featured/alarm Tools merely because of their names.
-    unique_tools = list(other_tools) + list(featured_tools)
+    unique_tools = displayed_other_tools + list(featured_tools)
     display_order = {tool: index for index, tool in enumerate(unique_tools)}
     df['_tool_display_order'] = df['Matching'].map(display_order)
     df = df.sort_values(['_tool_display_order', 'point_time']).drop(columns=['_tool_display_order']).reset_index(drop=True)
@@ -4474,7 +4521,7 @@ class SPCApp(QtWidgets.QMainWindow): # 將 QTabWidget 改為 QMainWindow
             self.oob_settings["by_tool_peer_gate_bypass_k_threshold"],
             type=float
         )
-        saved_percentile_profile = self.user_settings.value("oob/by_tool_percentile_profile_v1")
+        saved_percentile_profile = self.user_settings.value("oob/by_tool_percentile_profile_v2")
         self.oob_settings["by_tool_percentile_profile"] = normalize_by_tool_percentile_profile(
             saved_percentile_profile
             if saved_percentile_profile
@@ -4491,7 +4538,7 @@ class SPCApp(QtWidgets.QMainWindow): # 將 QTabWidget 改為 QMainWindow
         for key, value in self.oob_settings.items():
             if key == "by_tool_percentile_profile":
                 self.user_settings.setValue(
-                    "oob/by_tool_percentile_profile_v1",
+                    "oob/by_tool_percentile_profile_v2",
                     json.dumps(normalize_by_tool_percentile_profile(value), ensure_ascii=False),
                 )
                 continue
