@@ -4987,14 +4987,19 @@ class SPCApp(QtWidgets.QMainWindow): # 將 QTabWidget 改為 QMainWindow
         self.open_results_button.setToolTip(tr("open_results_hint", "開啟最近一次產生的 Excel 結果"))
         self.open_results_button.clicked.connect(self.open_oob_results)
         button_layout.addWidget(self.open_results_button)
+
+        self.export_oob_ppt_button = QtWidgets.QPushButton("Export OOB Alarm PPT")
+        self.export_oob_ppt_button.setEnabled(False)
+        self.export_oob_ppt_button.hide()
+        self.export_oob_ppt_button.clicked.connect(self.export_oob_alarm_ppt)
+        button_layout.addWidget(self.export_oob_ppt_button)
         
-        # 進度條 - 與按鈕水平對齊
+        # Compact progress bar alongside the action buttons.
         self.progress_bar = ModernProgressBar()
-        self.progress_bar.setMinimumHeight(35)
-        self.progress_bar.setFixedWidth(600)
+        self.progress_bar.setFixedHeight(35)
+        self.progress_bar.setFixedWidth(300)
         self.progress_bar.hide()  # 初始隱藏，啟動時再顯示
         button_layout.addWidget(self.progress_bar)
-        
         button_layout.addStretch()
         processing_layout.addLayout(button_layout)
         
@@ -6279,6 +6284,8 @@ class SPCApp(QtWidgets.QMainWindow): # 將 QTabWidget 改為 QMainWindow
 
     def process_charts(self):
         self._cancel_requested = False
+        self.export_oob_ppt_button.setEnabled(False)
+        self.export_oob_ppt_button.hide()
         self.start_button.setEnabled(False)
         self.start_button.setText(tr("processing", "處理中..."))
         self.cancel_process_button.setEnabled(True)
@@ -6463,6 +6470,8 @@ class SPCApp(QtWidgets.QMainWindow): # 將 QTabWidget 改為 QMainWindow
                 self.user_settings.setValue("history/last_oob_run", run_time)
                 self._refresh_home_status()
                 self.open_results_button.setEnabled(True)
+                self.export_oob_ppt_button.setEnabled(True)
+                self.export_oob_ppt_button.show()
                 QtWidgets.QMessageBox.information(
                     self, tr("processing_complete_title", "Processing Complete"),
                     tr("results_saved", "Results were saved to result_with_images.xlsx.")
@@ -7099,6 +7108,72 @@ class SPCApp(QtWidgets.QMainWindow): # 將 QTabWidget 改為 QMainWindow
             result['Cpk'] = np.nan
 
         print(f" - build_result 完成更新 result for {result.get('group_name', 'Unknown')}/{result.get('chart_name', 'Unknown')}")
+
+    def export_oob_alarm_ppt(self):
+        from oob_alarm_report import alarm_items, export_oob_alarm_ppt
+        results = list(self.results)
+        if not any(alarm_items(result) for result in results):
+            QtWidgets.QMessageBox.information(self, "OOB Alarm PPT", "目前沒有可匯出的異常結果，請先執行 OOB 分析。")
+            return
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Export OOB Alarm PPT", resource_path("OOB_Alarm_Report.pptx"), "PowerPoint (*.pptx)",
+        )
+        if not path:
+            return
+        if not path.lower().endswith('.pptx'):
+            path += '.pptx'
+        dialog = QtWidgets.QProgressDialog("Preparing OOB alarm report...", tr('cancel'), 0, len(results), self)
+        dialog.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
+        dialog.setMinimumDuration(0)
+        dialog.setAutoClose(False)
+        dialog.setAutoReset(False)
+        dialog.show()
+        self.export_oob_ppt_button.setEnabled(False)
+        self.start_button.setEnabled(False)
+
+        def progress(current, total):
+            dialog.setMaximum(total)
+            dialog.setValue(current)
+            QtWidgets.QApplication.processEvents()
+            return not dialog.wasCanceled()
+
+        try:
+            output = export_oob_alarm_ppt(
+                results, path, ensure_images=self.ensure_oob_report_images,
+                progress=progress, rule_checker=check_rules,
+            )
+            if output:
+                QtWidgets.QMessageBox.information(self, "OOB Alarm PPT", f"簡報已匯出：\n{output}")
+        except Exception as exc:
+            QtWidgets.QMessageBox.critical(self, "OOB Alarm PPT", f"匯出失敗：\n{exc}")
+        finally:
+            dialog.close()
+            self.export_oob_ppt_button.setEnabled(True)
+            self.start_button.setEnabled(True)
+
+    def ensure_oob_report_images(self, result):
+        """Reuse the saved four charts and generate missing By Tool exports on demand."""
+        self.ensure_result_chart_images(result)
+        for key, prefix, plotter in (
+            ('by_tool_color_path', 'ByTool_Color', plot_spc_by_tool_color),
+            ('by_tool_group_path', 'ByTool_Group', plot_spc_by_tool_group),
+        ):
+            path = result.get(key)
+            if path and os.path.isfile(str(path)):
+                continue
+            if result.get('raw_df') is None or result.get('chart_info') is None:
+                continue
+            path = make_output_image_path(prefix, result.get('group_name', 'NA'), result.get('chart_name', 'NA'))
+            canvas = plotter(
+                result['raw_df'], result['chart_info'],
+                result.get('weekly_start_date'), result.get('weekly_end_date'),
+                oob_info=result.get('OOB_Rule', 'N/A'), figure_size=(8, 3.6),
+            )
+            try:
+                canvas.figure.savefig(path, dpi=160, bbox_inches='tight')
+                result[key] = path
+            finally:
+                canvas.deleteLater()
 
     def ensure_result_chart_images(self, result):
         raw_df = result.get('raw_df')
@@ -9159,6 +9234,7 @@ class ModernProgressBar(QtWidgets.QWidget):
 
     def setFormat(self, text):
         self._text = text
+        self.setToolTip(text)
         self.update()
 
     def paintEvent(self, event):
@@ -9219,12 +9295,15 @@ class ModernProgressBar(QtWidgets.QWidget):
             font.setPointSize(12) # 字體加大到 12
             font.setFamily("Segoe UI")
             painter.setFont(font)
+            display_text = QtGui.QFontMetrics(font).elidedText(
+                self._text, QtCore.Qt.TextElideMode.ElideRight, max(0, rect.width() - 16),
+            )
             
             text_rect = QtCore.QRectF(rect)
             
             # 第一層：畫在背景上的文字 (使用深藍色)
             painter.setPen(self.bar_color)
-            painter.drawText(text_rect, QtCore.Qt.AlignmentFlag.AlignCenter, self._text)
+            painter.drawText(text_rect, QtCore.Qt.AlignmentFlag.AlignCenter, display_text)
             
             # 第二層：畫在進度條上的文字 (使用白色)
             # 設定裁切區域為進度條部分
@@ -9237,7 +9316,7 @@ class ModernProgressBar(QtWidgets.QWidget):
                 painter.setClipPath(final_clip)
                 
                 painter.setPen(self.text_color)
-                painter.drawText(text_rect, QtCore.Qt.AlignmentFlag.AlignCenter, self._text)
+                painter.drawText(text_rect, QtCore.Qt.AlignmentFlag.AlignCenter, display_text)
 
 # ============================================================================
 # CL Tighten Calculator Widget

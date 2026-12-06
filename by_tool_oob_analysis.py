@@ -29,6 +29,30 @@ PROFILE_VERSION = 2
 MIN_BY_TOOL_PLOT_COMPARISON_TOOLS = 2
 KShiftCalculator = Callable[..., Any]
 
+MISSING_TOOL_TOKENS = {"", "nan", "none", "null", "<na>", "unknown"}
+
+
+def valid_matching_mask(values: pd.Series) -> pd.Series:
+    """Return rows with a real Tool identifier, excluding missing placeholders."""
+    normalized = values.astype("string").str.strip()
+    return normalized.notna() & ~normalized.str.lower().isin(MISSING_TOOL_TOKENS)
+
+
+def filter_valid_matching_rows(
+    frame: pd.DataFrame,
+    matching_column: str = "Matching",
+) -> pd.DataFrame:
+    """Remove rows that cannot be attributed to a Tool and trim valid names."""
+    if frame is None:
+        return pd.DataFrame()
+    filtered = frame.copy()
+    if matching_column not in filtered.columns:
+        return filtered.iloc[0:0].copy()
+    mask = valid_matching_mask(filtered[matching_column])
+    filtered = filtered.loc[mask].copy()
+    filtered[matching_column] = filtered[matching_column].astype("string").str.strip().astype(str)
+    return filtered
+
 
 CURRENT_BY_TOOL_PERCENTILE_PROFILE = {
     "version": PROFILE_VERSION,
@@ -162,11 +186,8 @@ def filter_by_tool_plot_data(
     all_tools_json: str | None,
     matching_column: str = "Matching",
 ) -> pd.DataFrame:
-    """Keep only Tools eligible for By Tool Shift when rule details exist."""
-    frame = raw_data.copy()
-    if matching_column not in frame.columns:
-        frame[matching_column] = "Unknown"
-    frame[matching_column] = frame[matching_column].fillna("Unknown").astype(str)
+    """Focus on eligible Tools, falling back to raw data if none are eligible."""
+    frame = filter_valid_matching_rows(raw_data, matching_column)
 
     try:
         records = json.loads(all_tools_json) if all_tools_json else []
@@ -180,11 +201,10 @@ def filter_by_tool_plot_data(
         for item in records
         if isinstance(item, Mapping) and bool(item.get("eligible", False))
     }
-    # Once rule details exist, never draw Tools that were judged ineligible.
-    # Zero eligible Tools intentionally returns an empty frame so the chart
-    # shows its explicit "No eligible By Tool Shift data" state. A single
-    # eligible Tool remains visible even though no peer comparison is possible.
-    return frame[frame[matching_column].isin(eligible_tools)].copy()
+    eligible_frame = frame[frame[matching_column].isin(eligible_tools)].copy()
+    # Keep the raw-data view available when the whole chart cannot be analyzed.
+    # This fallback changes display only; eligibility and alarms remain unchanged.
+    return eligible_frame if not eligible_frame.empty else frame
 
 
 def has_eligible_by_tool_shift(all_tools_json: str | None) -> bool:
@@ -815,11 +835,13 @@ def evaluate_by_tool_new_rules(
     weekly = weekly_data.copy()
     for frame in (baseline, weekly):
         frame["point_val"] = pd.to_numeric(frame["point_val"], errors="coerce")
-        frame[matching_column] = frame[matching_column].fillna("Unknown").astype(str)
         frame.dropna(subset=["point_val"], inplace=True)
         if "point_time" in frame.columns:
             frame["point_time"] = pd.to_datetime(frame["point_time"], errors="coerce")
             frame.sort_values("point_time", inplace=True)
+
+    baseline = filter_valid_matching_rows(baseline, matching_column)
+    weekly = filter_valid_matching_rows(weekly, matching_column)
 
     baseline_groups = {name: group for name, group in baseline.groupby(matching_column)}
     weekly_groups = {name: group for name, group in weekly.groupby(matching_column)}

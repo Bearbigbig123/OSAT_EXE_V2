@@ -13,6 +13,26 @@ from translations import tr, get_translator
 from analysis_selection import clear_selected_analysis_rows, set_selected_analysis_rows
 from chart_limit_rules import missing_required_control_limits
 
+
+MISSING_TOOL_TOKENS = {"", "nan", "none", "null", "<na>", "unknown"}
+
+
+def count_missing_tool_values(csv_path, matching_column="Matching", chunksize=100000):
+    """Count missing Tool identifiers without loading a whole CSV into memory."""
+    total = 0
+    missing = 0
+    for chunk in pd.read_csv(
+        csv_path,
+        usecols=[matching_column],
+        dtype={matching_column: "string"},
+        chunksize=chunksize,
+    ):
+        values = chunk[matching_column].astype("string").str.strip()
+        invalid = values.isna() | values.str.lower().isin(MISSING_TOOL_TOKENS)
+        total += len(values)
+        missing += int(invalid.sum())
+    return missing, total
+
 # ============================================================================
 # 1. Worker Thread (負責邏輯與資料檢查)
 # ============================================================================
@@ -329,6 +349,26 @@ class DataValidatorWorker(QtCore.QThread):
                                     has_error_in_row = True
                                     file_format_error_count += 1
                                     csv_status = "Missing point_val"
+
+                                if 'Matching' not in df_csv.columns:
+                                    self.emit_log(
+                                        "Warning", f"CSV ({chart_id})",
+                                        "No 'Matching' column; Tool analysis has no Tool IDs",
+                                        "Add the Matching column. Rows without Tool IDs are excluded from Tool Shift and Tool Matching.",
+                                        found_file, source="CSV", row_num=row_num,
+                                    )
+                                    warning_count += 1
+                                else:
+                                    missing_tools, total_tools = count_missing_tool_values(found_file)
+                                    if missing_tools:
+                                        missing_percent = (missing_tools / total_tools * 100.0) if total_tools else 0.0
+                                        self.emit_log(
+                                            "Warning", f"CSV ({chart_id})",
+                                            f"Missing Tool IDs: {missing_tools}/{total_tools} ({missing_percent:.1f}%)",
+                                            "Restore the Tool/Matching source mapping. These rows are excluded from Tool Shift and Tool Matching.",
+                                            found_file, source="CSV", row_num=row_num,
+                                        )
+                                        warning_count += 1
                                 
                                 if 'point_time' not in df_csv.columns:
                                     self.emit_log("Unable to Execute", f"CSV ({chart_id})", "No 'point_time' column", "CSV file is missing 'point_time' column.", found_file, source="CSV", row_num=row_num)

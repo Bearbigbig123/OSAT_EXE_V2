@@ -1,4 +1,5 @@
 ﻿import os
+import re
 import pandas as pd
 import numpy as np
 from PyQt6 import QtWidgets, QtCore, QtGui
@@ -25,13 +26,15 @@ def tool_matching_sigma_denominator(sigma, chart_name, characteristic):
 
 
 def normalize_matching_groups(df, group_column="matching_group"):
-    """Normalize missing/blank Tool identifiers so pandas grouping stays safe."""
+    """Trim Tool identifiers and exclude rows that have no attributable Tool."""
     normalized = df.copy()
     if group_column not in normalized.columns:
-        normalized[group_column] = "Unknown"
-        return normalized
-    groups = normalized[group_column].fillna("Unknown").astype(str).str.strip()
-    normalized[group_column] = groups.mask(groups.eq(""), "Unknown")
+        return normalized.iloc[0:0].copy()
+    groups = normalized[group_column].astype("string").str.strip()
+    missing_tokens = {"", "nan", "none", "null", "<na>", "unknown"}
+    valid = groups.notna() & ~groups.str.lower().isin(missing_tokens)
+    normalized = normalized.loc[valid].copy()
+    normalized[group_column] = groups.loc[valid].astype(str)
     return normalized
 
 
@@ -144,12 +147,11 @@ def build_alarm_ppt_sections(all_results, mean_threshold=1.0):
         mean_threshold_value = float(mean_threshold)
     except (TypeError, ValueError):
         mean_threshold_value = 1.0
-    mean_threshold_label = format_matching_value(mean_threshold_value)
     mean_bands = [
         ("Mean Index >= 5 sigma", lambda value: value >= 5),
         ("3 sigma <= Mean Index < 5 sigma", lambda value: 3 <= value < 5),
         ("2 sigma <= Mean Index < 3 sigma", lambda value: 2 <= value < 3),
-        (f"{mean_threshold_label} sigma <= Mean Index < 2 sigma", lambda value: mean_threshold_value <= value < 2),
+        ("1 sigma <= Mean Index < 2 sigma", lambda value: mean_threshold_value <= value < 2),
     ]
     sigma_bands = [
         ("Sigma Index >= Alarm Threshold", lambda value: True),
@@ -171,6 +173,63 @@ def build_alarm_ppt_sections(all_results, mean_threshold=1.0):
                 band_rows.sort(key=lambda record: (-record["_sigma"], str(record["GroupName"]), str(record["ChartName"]), str(record["matching_group"])))
             sections.append({"category": category, "band": band_label, "records": band_rows})
     return sections
+
+
+def build_alarm_ppt_grade_summary(sections):
+    """Aggregate unique alarm Tools and Charts into management-level severity grades."""
+    records = [record for section in sections for record in section.get("records", [])]
+    lower_band_label = next(
+        (
+            section["band"]
+            for section in sections
+            if "Mean Index < 2 sigma" in str(section.get("band", ""))
+        ),
+        "1 sigma <= Mean Index < 2 sigma",
+    )
+    grade_specs = [
+        ("mean_ge_5", "Mean Index >= 5 sigma", lambda record: record.get("_category") != "Only Sigma Mismatching" and record.get("_mean", 0) >= 5),
+        ("mean_3_5", "3 sigma <= Mean Index < 5 sigma", lambda record: record.get("_category") != "Only Sigma Mismatching" and 3 <= record.get("_mean", 0) < 5),
+        ("mean_2_3", "2 sigma <= Mean Index < 3 sigma", lambda record: record.get("_category") != "Only Sigma Mismatching" and 2 <= record.get("_mean", 0) < 3),
+        ("mean_threshold_2", lower_band_label, lambda record: record.get("_category") != "Only Sigma Mismatching" and record.get("_mean", 0) < 2),
+        ("sigma_alarm", "Sigma Index >= Alarm Threshold", lambda record: record.get("_category") == "Only Sigma Mismatching"),
+        ("all_alarms", "All Alarm Types / Total", lambda record: True),
+    ]
+    summary = []
+    for key, label, predicate in grade_specs:
+        grade_records = [record for record in records if predicate(record)]
+        tool_keys = {
+            (str(record.get("GroupName")), str(record.get("ChartName")), str(record.get("matching_group")))
+            for record in grade_records
+        }
+        chart_keys = {
+            (str(record.get("GroupName")), str(record.get("ChartName")))
+            for record in grade_records
+        }
+        summary.append({
+            "key": key,
+            "label": label,
+            "tool_count": len(tool_keys),
+            "chart_count": len(chart_keys),
+            "type_counts": [
+                {
+                    "label": label,
+                    "tool_count": len({
+                        (str(record.get("GroupName")), str(record.get("ChartName")), str(record.get("matching_group")))
+                        for record in grade_records if record.get("_category") == category
+                    }),
+                    "chart_count": len({
+                        (str(record.get("GroupName")), str(record.get("ChartName")))
+                        for record in grade_records if record.get("_category") == category
+                    }),
+                }
+                for label, category in (
+                    ("Mean + Sigma", "Mean & Sigma Mismatching"),
+                    ("Only Mean", "Only Mean Mismatching"),
+                    ("Only Sigma", "Only Sigma Mismatching"),
+                )
+            ],
+        })
+    return summary
 
 
 def select_matching_detail_tools(records, focus_group, abnormal_type, settings, max_tools=10):
@@ -564,6 +623,20 @@ class ToolMatchingSettingsDialog(QtWidgets.QDialog):
         data_layout.addLayout(date_layout)
         
         layout.addWidget(data_group)
+
+        excel_scope_layout = QtWidgets.QHBoxLayout()
+        self.excel_scope_label = QtWidgets.QLabel(tr('tm_excel_scope'))
+        self.excel_abnormal_radio = QtWidgets.QRadioButton(tr('tm_excel_abnormal_only'))
+        self.excel_all_radio = QtWidgets.QRadioButton(tr('tm_excel_all'))
+        self.excel_scope_group = QtWidgets.QButtonGroup(self)
+        self.excel_scope_group.addButton(self.excel_abnormal_radio)
+        self.excel_scope_group.addButton(self.excel_all_radio)
+        self.excel_abnormal_radio.setChecked(True)
+        excel_scope_layout.addWidget(self.excel_scope_label)
+        excel_scope_layout.addWidget(self.excel_abnormal_radio)
+        excel_scope_layout.addWidget(self.excel_all_radio)
+        excel_scope_layout.addStretch()
+        layout.addLayout(excel_scope_layout)
         
         # 按鈕
         button_layout = QtWidgets.QHBoxLayout()
@@ -593,10 +666,13 @@ class ToolMatchingSettingsDialog(QtWidgets.QDialog):
             'fillnum_enabled': self.fillnum_checkbox.isChecked(),
             'fillnum_value': self.fillnum_spin.value(),
             'filter_mode': self.filter_mode_combo.currentIndex(),
+            'excel_abnormal_only': self.excel_abnormal_radio.isChecked(),
             'base_date': self.date_edit.date()
         }
     
     def set_settings(self, settings):
+        self.excel_abnormal_radio.setChecked(settings.get('excel_abnormal_only', True))
+        self.excel_all_radio.setChecked(not settings.get('excel_abnormal_only', True))
         self.mean_index_checkbox.setChecked(settings.get('mean_index_enabled', False))
         self.mean_index_threshold_spin.setValue(settings.get('mean_index_threshold', 1.0))
         self.sigma_index_checkbox.setChecked(settings.get('sigma_index_enabled', False))
@@ -637,6 +713,7 @@ class ToolMatchingWidget(QtWidgets.QWidget):
             'fillnum_enabled': False,
             'fillnum_value': 5,
             'filter_mode': 0,
+            'excel_abnormal_only': True,
             'base_date': QtCore.QDate.currentDate()
         }
         self._load_saved_settings()
@@ -653,7 +730,7 @@ class ToolMatchingWidget(QtWidgets.QWidget):
         )
 
     def _load_saved_settings(self):
-        bool_keys = ["mean_index_enabled", "sigma_index_enabled", "fillnum_enabled"]
+        bool_keys = ["mean_index_enabled", "sigma_index_enabled", "fillnum_enabled", "excel_abnormal_only"]
         for key in bool_keys:
             self.tool_matching_settings[key] = self.settings_store.value(
                 f"tool_matching/{key}", self.tool_matching_settings[key], type=bool
@@ -1167,7 +1244,8 @@ class ToolMatchingWidget(QtWidgets.QWidget):
                 'Insufficient Data' if K=="No Comparison" else sigma_index,
                 K, mean, std, mean_median, median_sigma, n, characteristic])
 
-    def _create_boxplot_single(self, subdf, gname, cname, results, focus_group=None, abnormal_type=""):
+    def _create_boxplot_single(self, subdf, gname, cname, results, focus_group=None,
+                               abnormal_type="", fast_export=False):
         try:
             import matplotlib.pyplot as plt
             import numpy as np
@@ -1214,10 +1292,14 @@ class ToolMatchingWidget(QtWidgets.QWidget):
         labels = [str(mg) for mg in unique_groups]
         display_labels = (["Others"] if other_groups else []) + labels
         styles = build_by_tool_plot_styles(labels)
+        focus_is_alarm = bool(str(abnormal_type or "").strip())
+        focus_color = "#DC2626" if focus_is_alarm else "#16A34A"
+        focus_fill = "#FEE2E2" if focus_is_alarm else "#DCFCE7"
+        focus_legend = "Alarm" if focus_is_alarm else "Selected"
         if reference_group in styles:
             styles[reference_group] = {**styles[reference_group], "color": "#2563EB"}
         if str(focus_group) in styles:
-            styles[str(focus_group)] = {**styles[str(focus_group)], "color": "#DC2626"}
+            styles[str(focus_group)] = {**styles[str(focus_group)], "color": focus_color}
         axis_layout = matching_axis_layout(len(display_labels))
         figure_size = (axis_layout["figure_width"], 4.8)
 
@@ -1235,11 +1317,20 @@ class ToolMatchingWidget(QtWidgets.QWidget):
                 for mg in other_groups
             }
             other_width = max(len(group_data) for group_data in sampled_other_data.values())
+            other_x_values = []
+            other_y_values = []
             for mg in other_groups:
                 group_data = sampled_other_data[mg].sort_values("point_time")
                 x_vals = np.arange(x_position, x_position + len(group_data))
-                scatter_ax.scatter(x_vals, group_data["point_val"].values, color="#9CA3AF",
-                                   marker='o', alpha=0.18, s=24, zorder=1)
+                other_x_values.append(x_vals)
+                other_y_values.append(group_data["point_val"].values)
+            # All Others share one style and one compact x-band. Combining
+            # them preserves the picture but avoids one render layer per Tool.
+            if other_x_values:
+                scatter_ax.scatter(
+                    np.concatenate(other_x_values), np.concatenate(other_y_values),
+                    color="#9CA3AF", marker='o', alpha=0.18, s=24, zorder=1,
+                )
             group_positions.append(x_position + other_width / 2 - 0.5)
             scatter_ax.axvline(x=x_position + other_width - 0.5, color='gray', alpha=0.3, zorder=1)
             x_position += other_width
@@ -1250,15 +1341,15 @@ class ToolMatchingWidget(QtWidgets.QWidget):
                 x_vals = np.arange(x_position, x_position + len(group_data))
                 y_vals = group_data["point_val"].values
                 style = styles[str(mg)]
-                is_alarm = str(mg) in alarm_groups
-                alpha = 0.95 if is_alarm else 0.45
+                is_featured = str(mg) in alarm_groups or str(mg) == str(focus_group)
+                alpha = 0.95 if is_featured else 0.45
                 scatter_ax.scatter(
                     x_vals, y_vals, color=style["color"], marker=style["marker"],
                     alpha=alpha, s=42, label=f'{mg}', zorder=3,
                 )
                 scatter_ax.plot(
                     x_vals, y_vals, color=style["color"],
-                    alpha=0.8 if is_alarm else 0.3, linewidth=1, zorder=2,
+                    alpha=0.8 if is_featured else 0.3, linewidth=1, zorder=2,
                 )
                 group_positions.append(x_position + len(group_data) / 2 - 0.5)
                 group_ranges[str(mg)] = (range_start, x_position + len(group_data) - 0.5)
@@ -1272,7 +1363,7 @@ class ToolMatchingWidget(QtWidgets.QWidget):
             if str(reference_group) in group_ranges:
                 scatter_ax.axvspan(*group_ranges[str(reference_group)], color="#DBEAFE", alpha=0.75, zorder=0)
             if str(focus_group) in group_ranges:
-                scatter_ax.axvspan(*group_ranges[str(focus_group)], color="#FEE2E2", alpha=0.78, zorder=0)
+                scatter_ax.axvspan(*group_ranges[str(focus_group)], color=focus_fill, alpha=0.78, zorder=0)
 
         detail_note = ""
         if focus_group is not None:
@@ -1302,7 +1393,7 @@ class ToolMatchingWidget(QtWidgets.QWidget):
         if focus_group is not None:
             from matplotlib.patches import Patch
             status_handles = [
-                Patch(facecolor="#FEE2E2", edgecolor="#DC2626", label=f"Alarm: {focus_group}"),
+                Patch(facecolor=focus_fill, edgecolor=focus_color, label=f"{focus_legend}: {focus_group}"),
             ]
             if reference_group is not None:
                 status_handles.append(Patch(
@@ -1319,7 +1410,10 @@ class ToolMatchingWidget(QtWidgets.QWidget):
                 fontsize=7 if len(unique_groups) > 10 else 'small',
                 ncol=axis_layout["legend_columns"],
             )
-        scatter_fig.tight_layout()
+        if fast_export:
+            scatter_fig.subplots_adjust(left=0.10, right=0.98, bottom=0.22, top=0.84)
+        else:
+            scatter_fig.tight_layout()
 
         # 2. 盒鬚圖
         box_fig, box_ax = plt.subplots(figsize=figure_size)
@@ -1336,11 +1430,11 @@ class ToolMatchingWidget(QtWidgets.QWidget):
                     if str(mg) == str(reference_group):
                         box_ax.axvspan(position - 0.5, position + 0.5, color="#DBEAFE", alpha=0.75, zorder=0)
                     if str(mg) == str(focus_group):
-                        box_ax.axvspan(position - 0.5, position + 0.5, color="#FEE2E2", alpha=0.78, zorder=0)
+                        box_ax.axvspan(position - 0.5, position + 0.5, color=focus_fill, alpha=0.78, zorder=0)
             for i, (patch, mg) in enumerate(zip(bp['boxes'], plot_groups)):
                 style = {"color": "#9CA3AF", "marker": "o"} if mg is None else styles[str(mg)]
-                is_alarm = str(mg) in alarm_groups
-                alpha = 0.95 if is_alarm else 0.45
+                is_featured = str(mg) in alarm_groups or str(mg) == str(focus_group)
+                alpha = 0.95 if is_featured else 0.45
                 patch.set_facecolor(style["color"])
                 patch.set_edgecolor(style["color"])
                 patch.set_alpha(alpha)
@@ -1362,7 +1456,7 @@ class ToolMatchingWidget(QtWidgets.QWidget):
             if focus_group is not None:
                 from matplotlib.patches import Patch
                 status_handles = [
-                    Patch(facecolor="#FEE2E2", edgecolor="#DC2626", label=f"Alarm: {focus_group}"),
+                    Patch(facecolor=focus_fill, edgecolor=focus_color, label=f"{focus_legend}: {focus_group}"),
                 ]
                 if reference_group is not None:
                     status_handles.append(Patch(
@@ -1389,7 +1483,10 @@ class ToolMatchingWidget(QtWidgets.QWidget):
             ha='right',
             fontsize=axis_layout["fontsize"],
         )
-        box_fig.tight_layout()
+        if fast_export:
+            box_fig.subplots_adjust(left=0.10, right=0.98, bottom=0.22, top=0.84)
+        else:
+            box_fig.tight_layout()
 
         figures = {'scatter': scatter_fig, 'box': box_fig}
         if focus_group is None:
@@ -1532,7 +1629,14 @@ class ToolMatchingWidget(QtWidgets.QWidget):
             QtWidgets.QMessageBox.warning(self, tr('export_failed'), "No analysis data to export. Please run analysis first.")
             return
 
-        total = len(self.current_export_data)
+        self._pending_excel_data = [
+            row for row in self.current_export_data
+            if not self.tool_matching_settings.get("excel_abnormal_only", True) or bool(row[0])
+        ]
+        if not self._pending_excel_data:
+            QtWidgets.QMessageBox.information(self, tr('export_to_excel'), tr('tm_excel_no_alarms'))
+            return
+        total = len(self._pending_excel_data)
 
         self.export_dialog = QtWidgets.QProgressDialog(tr('exporting_charts'), tr('cancel'), 0, total, self)
         self.export_dialog.setWindowTitle(tr('export_progress'))
@@ -1609,216 +1713,249 @@ class ToolMatchingWidget(QtWidgets.QWidget):
         return not self.ppt_export_dialog.wasCanceled()
 
     def _export_alarm_ppt(self, sections, progress_callback=None):
-        import tempfile
         import shutil
+        import tempfile
         from pptx import Presentation
-        from pptx.enum.shapes import MSO_SHAPE
-        from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
         from pptx.dml.color import RGBColor
+        from pptx.enum.shapes import MSO_SHAPE
+        from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
         from pptx.util import Inches, Pt
 
         presentation = Presentation()
         presentation.slide_width = Inches(13.333)
         presentation.slide_height = Inches(7.5)
         blank_layout = presentation.slide_layouts[6]
-        navy, red, orange = RGBColor(31, 58, 93), RGBColor(192, 38, 45), RGBColor(194, 65, 12)
-        pale_gray, white = RGBColor(245, 247, 250), RGBColor(255, 255, 255)
+
+        sidebar_navy = RGBColor(20, 40, 61)
+        sidebar_active = RGBColor(48, 69, 91)
+        content_navy = RGBColor(35, 54, 76)
+        alert_red = RGBColor(183, 73, 73)
+        accent_red = RGBColor(191, 80, 80)
+        background_gray = RGBColor(247, 249, 252)
+        line_gray = RGBColor(213, 220, 229)
+        muted = RGBColor(106, 124, 143)
+        sidebar_muted = RGBColor(129, 152, 175)
+        white = RGBColor(255, 255, 255)
+        sidebar_width = 2.25
+        content_left = 2.72
+        content_width = 9.9
+
+        ordered_records = [record for section in sections for record in section["records"]]
+        alarm_count = len({
+            (str(record["GroupName"]), str(record["ChartName"]), str(record["matching_group"]))
+            for record in ordered_records
+        })
+        affected_chart_count = len({
+            (str(record["GroupName"]), str(record["ChartName"]))
+            for record in ordered_records
+        })
+        report_slide_count = 1 + len(sections) + len(ordered_records)
+        grade_summary = build_alarm_ppt_grade_summary(sections)
+
+        def add_rect(slide, left, top, width, height, fill, border=None):
+            shape = slide.shapes.add_shape(
+                MSO_SHAPE.RECTANGLE, Inches(left), Inches(top), Inches(width), Inches(height),
+            )
+            shape.fill.solid()
+            shape.fill.fore_color.rgb = fill
+            shape.line.color.rgb = border or fill
+            return shape
 
         def add_text(slide, text_value, left, top, width, height, font_size=12, bold=False,
-                     color=RGBColor(32, 42, 56), align=PP_ALIGN.LEFT, fill=None,
-                     border=None, margin=0.08, valign=MSO_ANCHOR.MIDDLE):
-            shape = slide.shapes.add_textbox(Inches(left), Inches(top), Inches(width), Inches(height))
-            if fill is not None or border is not None:
-                shape = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(left), Inches(top), Inches(width), Inches(height))
-                shape.fill.solid()
-                shape.fill.fore_color.rgb = fill or white
-                shape.line.color.rgb = border or fill or white
+                     color=content_navy, align=PP_ALIGN.LEFT, fill=None, border=None,
+                     margin=0.06, valign=MSO_ANCHOR.MIDDLE):
+            if fill is None and border is None:
+                shape = slide.shapes.add_textbox(
+                    Inches(left), Inches(top), Inches(width), Inches(height),
+                )
+            else:
+                shape = add_rect(slide, left, top, width, height, fill or white, border)
             frame = shape.text_frame
             frame.clear()
             frame.margin_left = frame.margin_right = Inches(margin)
-            frame.margin_top = frame.margin_bottom = Inches(0.03)
+            frame.margin_top = frame.margin_bottom = Inches(0.02)
             frame.vertical_anchor = valign
             paragraph = frame.paragraphs[0]
             paragraph.text = str(text_value)
             paragraph.alignment = align
             run = paragraph.runs[0]
-            run.font.name = "Arial"
+            run.font.name = "Segoe UI"
             run.font.size = Pt(font_size)
             run.font.bold = bold
             run.font.color.rgb = color
             return shape
 
-        def add_section_slide(section):
-            slide = presentation.slides.add_slide(blank_layout)
+        def active_key(category):
+            return {
+                "Mean & Sigma Mismatching": "mean_sigma",
+                "Only Mean Mismatching": "mean",
+                "Only Sigma Mismatching": "sigma",
+            }.get(category, "overview")
+
+        def add_sidebar_item(slide, key, label, top, active):
+            if key == active:
+                add_rect(slide, 0.12, top, 2.02, 0.52, sidebar_active)
+                add_rect(slide, 0.12, top, 0.06, 0.52, accent_red)
+                color, bold = white, True
+            else:
+                color, bold = RGBColor(193, 205, 217), False
+            add_text(slide, label, 0.34, top + 0.06, 1.72, 0.4, 10.5, bold, color)
+
+        def add_chrome(slide, active="overview", eyebrow="TOOL MATCHING / PERFORMANCE REVIEW"):
             background = slide.background.fill
             background.solid()
-            background.fore_color.rgb = navy
-            add_text(slide, section["category"], 0.85, 1.65, 11.6, 0.8, 30, True, white, PP_ALIGN.CENTER)
-            add_text(slide, f"Next Section: {section['band']}", 1.15, 2.65, 11.0, 0.75, 23, True, white, PP_ALIGN.CENTER, orange, orange)
-            add_text(slide, f"{len(section['records'])} alarm tool(s)", 1.2, 3.75, 10.9, 0.5, 17, False, RGBColor(220, 229, 239), PP_ALIGN.CENTER)
-            add_text(slide, "Tool Matching Alarm Review", 1.2, 6.65, 10.9, 0.35, 11, False, RGBColor(185, 199, 216), PP_ALIGN.CENTER)
-
-        def add_metric(slide, label, value, left, width, alarm=False):
-            add_text(slide, label, left, 1.14, width, 0.28, 8, True, RGBColor(85, 98, 112), PP_ALIGN.CENTER, pale_gray, RGBColor(210, 216, 224))
-            add_text(slide, format_matching_value(value, index_value="Index" in label, detailed=True), left, 1.42, width, 0.38, 12, True, red if alarm else navy, PP_ALIGN.CENTER, white, RGBColor(210, 216, 224))
+            background.fore_color.rgb = background_gray
+            add_rect(slide, 0, 0, sidebar_width, 7.5, sidebar_navy)
+            add_text(slide, "TOOL MATCHING", 0.25, 0.28, 1.82, 0.3, 12, True, white)
+            add_text(slide, "PERFORMANCE REVIEW", 0.25, 0.58, 1.82, 0.24, 7, False, sidebar_muted)
+            add_rect(slide, 0.25, 0.94, 1.75, 0.015, RGBColor(64, 83, 104))
+            add_text(slide, "OVERVIEW", 0.25, 1.22, 1.7, 0.24, 7, False, sidebar_muted)
+            add_sidebar_item(slide, "overview", "Summary", 1.5, active)
+            add_text(slide, "ALARM TYPE", 0.25, 2.28, 1.7, 0.24, 7, False, sidebar_muted)
+            add_sidebar_item(slide, "mean_sigma", "Mean + Sigma", 2.56, active)
+            add_sidebar_item(slide, "mean", "Only Mean", 3.14, active)
+            add_sidebar_item(slide, "sigma", "Only Sigma", 3.72, active)
+            add_text(slide, "QUALITY ENGINEERING", 0.25, 7.05, 1.82, 0.2, 7, False, sidebar_muted)
+            add_rect(slide, content_left, 0.62, content_width, 0.06, accent_red)
+            add_text(slide, eyebrow, content_left + 0.06, 0.83, content_width - 0.12, 0.28, 8, False, muted)
+            add_text(slide, "TOOL MATCHING REVIEW", 10.65, 7.05, 2.0, 0.2, 8, False, sidebar_muted, PP_ALIGN.RIGHT)
 
         def add_placeholder(slide, title, left, top, width, height):
-            shape = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(left), Inches(top), Inches(width), Inches(height))
-            shape.fill.solid()
-            shape.fill.fore_color.rgb = white
-            shape.line.color.rgb = RGBColor(160, 170, 181)
+            shape = add_rect(slide, left, top, width, height, white, RGBColor(160, 170, 181))
             shape.line.dash_style = 2
-            add_text(slide, title, left + 0.08, top + 0.08, width - 0.16, 0.28, 10, True, navy)
+            add_text(slide, title, left + 0.12, top + 0.08, width - 0.24, 0.25, 9, True, content_navy)
             return shape
 
-        def add_summary_slides():
-            ordered_records = [record for section in sections for record in section["records"]]
-            rows_per_slide = 12
-            page_count = max(1, (len(ordered_records) + rows_per_slide - 1) // rows_per_slide)
-            headers = ["Priority", "Alarm Tool", "Group / Chart", "Alarm Type", "Mean Index", "Sigma Index", "Severity"]
-            column_widths = [0.65, 1.25, 3.65, 1.55, 1.05, 1.05, 3.43]
+        def display_band(label):
+            text = str(label)
+            if "Mean Index >= 5" in text:
+                return ">= 5 sigma"
+            if "3 sigma <=" in text:
+                return "3 - 5 sigma"
+            if "2 sigma <=" in text:
+                return "2 - 3 sigma"
+            if "Mean Index < 2" in text:
+                return "1 - 2 sigma"
+            return "ALARM"
 
-            for page_index in range(page_count):
-                page_records = ordered_records[page_index * rows_per_slide:(page_index + 1) * rows_per_slide]
-                slide = presentation.slides.add_slide(blank_layout)
-                add_text(slide, "Tool Matching Alarm Summary", 0, 0, 13.333, 0.68, 25, True, white, fill=navy, border=navy, margin=0.35)
-                subtitle = f"{len(ordered_records)} alarm tool(s)  |  Sorted by mismatch type and severity"
-                if page_count > 1:
-                    subtitle += f"  |  Summary {page_index + 1}/{page_count}"
-                add_text(slide, subtitle, 0.35, 0.78, 12.63, 0.42, 11, True, navy, fill=pale_gray, border=RGBColor(210, 216, 224), margin=0.12)
+        def add_grade_card(slide, grade, left, top, width=3.15):
+            add_rect(slide, left, top, width, 1.3, white, line_gray)
+            add_rect(slide, left, top, 0.06, 1.3, alert_red if grade["tool_count"] else line_gray)
+            add_text(slide, grade["label"], left + 0.14, top + 0.05, width - 0.24, 0.24, 7.5, True, content_navy)
+            add_text(slide, f"TOTAL: {grade['tool_count']} TOOLS / {grade['chart_count']} CHARTS",
+                     left + 0.14, top + 0.3, width - 0.24, 0.22, 8, True, alert_red)
+            add_text(slide, "ALARM TYPE", left + 0.14, top + 0.55, 1.42, 0.18, 6.5, True, muted)
+            add_text(slide, "TOOLS", left + 1.72, top + 0.55, 0.6, 0.18, 6.5, True, muted, PP_ALIGN.RIGHT)
+            add_text(slide, "CHARTS", left + 2.36, top + 0.55, 0.64, 0.18, 6.5, True, muted, PP_ALIGN.RIGHT)
+            for index, counts in enumerate(grade["type_counts"]):
+                row_top = top + 0.75 + index * 0.17
+                add_text(slide, counts["label"], left + 0.14, row_top, 1.5, 0.18, 7, True, content_navy)
+                add_text(slide, counts["tool_count"], left + 1.72, row_top, 0.6, 0.18, 7, True, content_navy, PP_ALIGN.RIGHT)
+                add_text(slide, counts["chart_count"], left + 2.36, row_top, 0.64, 0.18, 7, True, content_navy, PP_ALIGN.RIGHT)
 
-                table_shape = slide.shapes.add_table(
-                    len(page_records) + 1, len(headers),
-                    Inches(0.35), Inches(1.4), Inches(12.63), Inches(5.48),
-                )
-                table = table_shape.table
-                for index, width in enumerate(column_widths):
-                    table.columns[index].width = Inches(width)
-
-                for column_index, header in enumerate(headers):
-                    cell = table.cell(0, column_index)
-                    cell.text = header
-                    cell.fill.solid()
-                    cell.fill.fore_color.rgb = navy
-                    cell.margin_left = cell.margin_right = Inches(0.04)
-                    paragraph = cell.text_frame.paragraphs[0]
-                    paragraph.alignment = PP_ALIGN.CENTER
-                    paragraph.runs[0].font.name = "Arial"
-                    paragraph.runs[0].font.size = Pt(9)
-                    paragraph.runs[0].font.bold = True
-                    paragraph.runs[0].font.color.rgb = white
-
-                for row_index, record in enumerate(page_records, start=1):
-                    alarm_type = {
-                        "Mean, Sigma": "Mean + Sigma",
-                        "Mean": "Only Mean",
-                        "Sigma": "Only Sigma",
-                    }.get(str(record["AbnormalType"]), str(record["AbnormalType"]))
-                    severity = next(
-                        section["band"] for section in sections if record in section["records"]
-                    )
-                    values = [
-                        page_index * rows_per_slide + row_index,
-                        record["matching_group"],
-                        f"{record['GroupName']} / {record['ChartName']}",
-                        alarm_type,
-                        format_matching_value(record["mean_matching_index"], index_value=True),
-                        format_matching_value(record["sigma_matching_index"], index_value=True),
-                        severity,
-                    ]
-                    row_fill = (
-                        RGBColor(254, 242, 242) if alarm_type == "Mean + Sigma"
-                        else RGBColor(255, 247, 237) if alarm_type == "Only Mean"
-                        else RGBColor(239, 246, 255)
-                    )
-                    for column_index, value in enumerate(values):
-                        cell = table.cell(row_index, column_index)
-                        cell.text = str(value)
-                        cell.fill.solid()
-                        cell.fill.fore_color.rgb = row_fill if row_index % 2 else white
-                        cell.margin_left = cell.margin_right = Inches(0.04)
-                        cell.margin_top = cell.margin_bottom = Inches(0.02)
-                        paragraph = cell.text_frame.paragraphs[0]
-                        paragraph.alignment = PP_ALIGN.LEFT if column_index in (1, 2, 6) else PP_ALIGN.CENTER
-                        run = paragraph.runs[0]
-                        run.font.name = "Arial"
-                        run.font.size = Pt(8)
-                        run.font.bold = column_index == 1
-                        run.font.color.rgb = navy
-
-                add_text(slide, "Priority order: Mean + Sigma > Only Mean > Only Sigma", 0.35, 7.02, 12.63, 0.26, 9, False, RGBColor(95, 105, 118), PP_ALIGN.RIGHT)
-
-        def add_count_summary_slide():
-            alarm_count = sum(len(section["records"]) for section in sections)
-            detail_summary_pages = max(1, (alarm_count + 11) // 12)
-            report_slide_count = 1 + detail_summary_pages + len(sections) + alarm_count
+        def add_overview_slide():
             slide = presentation.slides.add_slide(blank_layout)
-            add_text(slide, "Tool Matching Alarm Count Summary", 0, 0, 13.333, 0.68, 25, True, white, fill=navy, border=navy, margin=0.35)
+            add_chrome(slide, "overview", "TOOL MATCHING / OVERVIEW")
+            add_text(slide, "Tool Matching Alarm Count Summary", content_left, 1.22, content_width, 0.55, 25, True, content_navy)
+            add_text(slide, "Severity and alarm-type counts. Chart counts may overlap across alarm types.", content_left, 1.72, content_width, 0.28, 9, False, muted)
 
-            cards = [
-                ("TOTAL ALARM CASES", alarm_count, red),
-                ("SEVERITY SECTIONS", len(sections), orange),
-                ("TOTAL REPORT SLIDES", report_slide_count, navy),
-            ]
-            for index, (label, value, color) in enumerate(cards):
-                left = 0.35 + index * 4.31
-                add_text(slide, label, left, 0.9, 4.0, 0.34, 10, True, RGBColor(85, 98, 112), PP_ALIGN.CENTER, pale_gray, RGBColor(210, 216, 224))
-                add_text(slide, value, left, 1.24, 4.0, 0.72, 28, True, color, PP_ALIGN.CENTER, white, RGBColor(210, 216, 224))
+            add_rect(slide, content_left, 2.12, 4.78, 1.12, white, line_gray)
+            add_text(slide, "TOTAL ALARM CASES", content_left + 0.2, 2.25, 2.8, 0.24, 8, True, muted)
+            add_text(slide, alarm_count, content_left + 0.2, 2.48, 2.3, 0.58, 32, True, alert_red)
+            add_rect(slide, 7.84, 2.12, 4.78, 1.12, white, line_gray)
+            add_text(slide, "AFFECTED CHARTS", 8.04, 2.25, 2.8, 0.24, 8, True, muted)
+            add_text(slide, affected_chart_count, 8.04, 2.48, 2.3, 0.58, 32, True, content_navy)
 
-            headers = ["Mismatch Type", "Severity Level", "Alarm Slides"]
-            table_shape = slide.shapes.add_table(
-                len(sections) + 1, len(headers),
-                Inches(0.75), Inches(2.25), Inches(11.83), Inches(4.45),
+            add_text(slide, "SEVERITY DISTRIBUTION", content_left, 3.5, 3.0, 0.25, 8, True, muted)
+            for index, grade in enumerate(grade_summary):
+                add_grade_card(slide, grade, content_left + (index % 3) * 3.37, 3.82 + (index // 3) * 1.46)
+            add_text(slide, f"TOTAL REPORT SLIDES: {report_slide_count}", content_left, 6.72, content_width, 0.24, 8, True, muted, PP_ALIGN.RIGHT)
+
+        def add_section_slide(section):
+            slide = presentation.slides.add_slide(blank_layout)
+            active = active_key(section["category"])
+            add_chrome(slide, active, f"TOOL MATCHING / {section['category'].upper()}")
+            is_sigma = section["category"] == "Only Sigma Mismatching"
+            add_text(slide, "Sigma Index" if is_sigma else "Mean Index", content_left, 1.42, 5.5, 0.58, 29, True, content_navy)
+            add_text(slide, display_band(section["band"]), content_left - 0.14, 2.05, content_width, 1.35, 54, True, alert_red)
+            add_text(slide, section["band"], content_left, 3.34, content_width, 0.3, 9, False, muted)
+            add_rect(slide, content_left, 3.9, content_width, 0.018, line_gray)
+            tool_count = len({
+                (str(record["GroupName"]), str(record["ChartName"]), str(record["matching_group"]))
+                for record in section["records"]
+            })
+            chart_count = len({
+                (str(record["GroupName"]), str(record["ChartName"]))
+                for record in section["records"]
+            })
+            add_text(slide, "Worse Tools", content_left, 4.3, 2.8, 0.3, 11, False, muted)
+            add_text(slide, tool_count, content_left, 4.65, 2.8, 0.55, 27, True, content_navy)
+            add_rect(slide, 6.38, 4.18, 0.018, 1.05, line_gray)
+            add_text(slide, "Affected Charts", 6.82, 4.3, 2.8, 0.3, 11, False, muted)
+            add_text(slide, chart_count, 6.82, 4.65, 2.8, 0.55, 27, True, content_navy)
+
+        def add_metric(slide, label, value, left, width, alarm=False):
+            add_text(slide, label.upper(), left, 1.72, width, 0.22, 6.5, True, muted, PP_ALIGN.CENTER, background_gray, line_gray)
+            add_text(
+                slide, format_matching_value(value, index_value="Index" in label, detailed=True),
+                left, 1.94, width, 0.38, 10.5, True,
+                alert_red if alarm else content_navy, PP_ALIGN.CENTER, white, line_gray,
             )
-            table = table_shape.table
-            for index, width in enumerate((3.25, 6.75, 1.83)):
-                table.columns[index].width = Inches(width)
-            for column_index, header in enumerate(headers):
-                cell = table.cell(0, column_index)
-                cell.text = header
-                cell.fill.solid()
-                cell.fill.fore_color.rgb = navy
-                paragraph = cell.text_frame.paragraphs[0]
-                paragraph.alignment = PP_ALIGN.CENTER
-                run = paragraph.runs[0]
-                run.font.name = "Arial"
-                run.font.size = Pt(11)
-                run.font.bold = True
-                run.font.color.rgb = white
 
-            category_labels = {
-                "Mean & Sigma Mismatching": "Mean + Sigma",
-                "Only Mean Mismatching": "Only Mean",
-                "Only Sigma Mismatching": "Only Sigma",
-            }
-            for row_index, section in enumerate(sections, start=1):
-                values = [
-                    category_labels.get(section["category"], section["category"]),
-                    section["band"],
-                    len(section["records"]),
-                ]
-                row_fill = RGBColor(248, 250, 252) if row_index % 2 else white
-                for column_index, value in enumerate(values):
-                    cell = table.cell(row_index, column_index)
-                    cell.text = str(value)
-                    cell.fill.solid()
-                    cell.fill.fore_color.rgb = row_fill
-                    cell.margin_left = cell.margin_right = Inches(0.08)
-                    paragraph = cell.text_frame.paragraphs[0]
-                    paragraph.alignment = PP_ALIGN.CENTER if column_index == 2 else PP_ALIGN.LEFT
-                    run = paragraph.runs[0]
-                    run.font.name = "Arial"
-                    run.font.size = Pt(10)
-                    run.font.bold = column_index in (0, 2)
-                    run.font.color.rgb = navy
+        def add_detail_slide(section, record, exported, temp_dir):
+            slide = presentation.slides.add_slide(blank_layout)
+            add_chrome(slide, active_key(section["category"]), f"TOOL MATCHING / {section['category'].upper()}")
+            alarm_label = {
+                "Mean, Sigma": "MEAN + SIGMA MISMATCH",
+                "Mean": "MEAN MISMATCH", "Sigma": "SIGMA MISMATCH",
+            }.get(str(record["AbnormalType"]), "TOOL MATCHING ALARM")
+            add_text(slide, f"ALARM TOOL: {record['matching_group']}", content_left, 1.15, 2.3, 0.34, 9, True, white, PP_ALIGN.CENTER, alert_red, alert_red)
+            add_text(slide, f"{record['matching_group']}  |  {alarm_label}", 5.2, 1.12, 7.42, 0.4, 17, True, content_navy, PP_ALIGN.RIGHT)
+            context = (
+                f"Group: {record['GroupName']}   |   Chart: {record['ChartName']}"
+                f"   |   Severity: {section['band']}"
+            )
+            add_text(slide, context, content_left, 1.48, content_width, 0.22, 7.5, False, muted, PP_ALIGN.RIGHT)
+            metrics = [
+                ("Mean Index", record["mean_matching_index"], "Mean" in str(record["AbnormalType"])),
+                ("Sigma Index", record["sigma_matching_index"], "Sigma" in str(record["AbnormalType"])),
+                ("K", record["K"], False), ("Mean", record["mean"], False),
+                ("Sigma", record["sigma"], False), ("Sample Size", record["samplesize"], False),
+            ]
+            metric_width = content_width / len(metrics)
+            for index, (label, value, alarm) in enumerate(metrics):
+                add_metric(slide, label, value, content_left + index * metric_width, metric_width, alarm)
 
-            add_text(slide, "Alarm Slides count includes one response slide per alarm tool.", 0.75, 6.92, 11.83, 0.26, 9, False, RGBColor(95, 105, 118), PP_ALIGN.RIGHT)
+            chart_key = (str(record["GroupName"]), str(record["ChartName"]))
+            figures = None
+            if hasattr(self, "chart_plot_data") and chart_key in self.chart_plot_data:
+                figures = self._create_boxplot_single(
+                    self.chart_plot_data[chart_key], chart_key[0], chart_key[1],
+                    getattr(self, "analysis_results", []), str(record["matching_group"]),
+                    str(record["AbnormalType"]),
+                )
+            chart_specs = [("scatter", "SPC Trend", 2.55), ("box", "Tool Distribution", 4.72)]
+            for chart_name, fallback_title, top in chart_specs:
+                figure = figures.get(chart_name) if figures else None
+                if figure is None:
+                    add_placeholder(slide, f"{fallback_title} - Chart unavailable", content_left, top, 4.85, 1.88)
+                else:
+                    image_path = os.path.join(temp_dir, f"{exported}_{chart_name}.png")
+                    figure.savefig(image_path, format="png", bbox_inches="tight", dpi=120, facecolor="white")
+                    slide.shapes.add_picture(image_path, Inches(content_left), Inches(top), Inches(4.85), Inches(1.88))
+
+            add_placeholder(slide, "Root Cause", 7.82, 2.55, 4.8, 0.9)
+            add_placeholder(slide, "Corrective / Preventive Action", 7.82, 3.58, 4.8, 0.98)
+            fields = [("Owner", 7.82, 1.45), ("Due Date", 9.4, 1.45), ("Status", 10.98, 1.64)]
+            for label, left, width in fields:
+                add_placeholder(slide, label, left, 4.69, width, 0.6)
+            add_placeholder(slide, "Supplier Evidence / Insert Image Here", 7.82, 5.42, 4.8, 1.2)
+            add_text(slide, f"Characteristic: {record['characteristic']}", 7.82, 6.72, 4.8, 0.2, 8, False, muted, PP_ALIGN.RIGHT)
 
         temp_dir = tempfile.mkdtemp(prefix="tool_matching_ppt_")
         exported = 0
         try:
-            add_count_summary_slide()
-            add_summary_slides()
+            add_overview_slide()
             for section in sections:
                 add_section_slide(section)
                 for record in section["records"]:
@@ -1826,68 +1963,8 @@ class ToolMatchingWidget(QtWidgets.QWidget):
                         exported, f"{record['GroupName']} / {record['ChartName']} / {record['matching_group']}",
                     ):
                         return None
-                    slide = presentation.slides.add_slide(blank_layout)
-                    alarm_label = {
-                        "Mean, Sigma": "MEAN + SIGMA MISMATCH",
-                        "Mean": "MEAN MISMATCH",
-                        "Sigma": "SIGMA MISMATCH",
-                    }.get(str(record["AbnormalType"]), "TOOL MATCHING ALARM")
-                    add_text(
-                        slide, f"{record['matching_group']}  |  {alarm_label}",
-                        0, 0, 13.333, 0.62, 26, True, white,
-                        fill=navy, border=navy, margin=0.35,
-                    )
-                    add_text(
-                        slide, f"ALARM TOOL: {record['matching_group']}",
-                        0.35, 0.7, 2.55, 0.34, 11, True, white, PP_ALIGN.CENTER,
-                        fill=red, border=red, margin=0.08,
-                    )
-                    context = (
-                        f"Group: {record['GroupName']}   |   Chart: {record['ChartName']}"
-                        f"   |   Severity: {section['band']}"
-                    )
-                    add_text(
-                        slide, context, 3.02, 0.7, 9.96, 0.34, 9, True, navy,
-                        fill=pale_gray, border=RGBColor(210, 216, 224), margin=0.12,
-                    )
-
-                    metrics = [
-                        ("Mean Index", record["mean_matching_index"], "Mean" in str(record["AbnormalType"])),
-                        ("Sigma Index", record["sigma_matching_index"], "Sigma" in str(record["AbnormalType"])),
-                        ("Threshold / K", record["K"], False), ("Mean", record["mean"], False),
-                        ("Sigma", record["sigma"], False), ("Sample Size", record["samplesize"], False),
-                    ]
-                    metric_width = 6.25 / len(metrics)
-                    for index, (label, value, alarm) in enumerate(metrics):
-                        add_metric(slide, label, value, 0.35 + index * metric_width, metric_width, alarm)
-
-                    chart_key = (str(record["GroupName"]), str(record["ChartName"]))
-                    figures = None
-                    if hasattr(self, "chart_plot_data") and chart_key in self.chart_plot_data:
-                        figures = self._create_boxplot_single(
-                            self.chart_plot_data[chart_key], chart_key[0], chart_key[1],
-                            getattr(self, "analysis_results", []), str(record["matching_group"]),
-                            str(record["AbnormalType"]),
-                        )
-                    chart_specs = [("scatter", "SPC Trend", 1.96), ("box", "Tool Distribution", 4.35)]
-                    for chart_name, fallback_title, top in chart_specs:
-                        figure = figures.get(chart_name) if figures else None
-                        if figure is None:
-                            add_placeholder(slide, f"{fallback_title} - Chart unavailable", 0.35, top, 6.25, 2.2)
-                        else:
-                            image_path = os.path.join(temp_dir, f"{exported}_{chart_name}.png")
-                            figure.savefig(image_path, format="png", bbox_inches="tight", dpi=120, facecolor="white")
-                            slide.shapes.add_picture(image_path, Inches(0.35), Inches(top), Inches(6.25), Inches(2.2))
-
-                    add_placeholder(slide, "Root Cause", 6.85, 1.14, 6.13, 1.05)
-                    add_placeholder(slide, "Corrective / Preventive Action", 6.85, 2.3, 6.13, 1.15)
-                    fields = [("Owner", 6.85, 2.0), ("Due Date", 8.95, 1.9), ("Status", 10.95, 2.03)]
-                    for label, left, width in fields:
-                        add_placeholder(slide, label, left, 3.57, width, 0.63)
-                    add_placeholder(slide, "Supplier Evidence / Insert Image Here", 6.85, 4.32, 6.13, 2.23)
-                    add_text(slide, f"Severity: {section['band']}  |  Characteristic: {record['characteristic']}", 6.85, 6.68, 6.13, 0.3, 9, False, RGBColor(95, 105, 118), PP_ALIGN.RIGHT)
+                    add_detail_slide(section, record, exported, temp_dir)
                     exported += 1
-
             output_path = self._get_resource_path("Tool_Matching_Alarm_Report.pptx")
             presentation.save(output_path)
             if progress_callback:
@@ -1913,7 +1990,7 @@ class ToolMatchingWidget(QtWidgets.QWidget):
             return not cancelled[0]
 
         try:
-            output_path = self._export_to_excel(self.current_export_data, progress_callback=progress_callback)
+            output_path = self._export_to_excel(self._pending_excel_data, progress_callback=progress_callback)
         except Exception as e:
             self.export_dialog.canceled.disconnect(on_cancel)
             self.export_dialog.close()
@@ -2056,7 +2133,6 @@ class ToolMatchingWidget(QtWidgets.QWidget):
     def _export_to_excel(self, all_results, progress_callback=None):
             try:
                 import io
-                from PIL import Image
                 import matplotlib.cm as cm
                 import tempfile
                 import shutil
@@ -2098,20 +2174,33 @@ class ToolMatchingWidget(QtWidgets.QWidget):
             # A spilled image isn't fully hidden when its data row is filtered.
             img_display_width, img_display_height = 440, 240
 
-            def image_scale_for_excel(source_image):
-                source_width, source_height = source_image.size
-                dpi = source_image.info.get('dpi', (96, 96))
-                try:
-                    x_dpi, y_dpi = float(dpi[0]), float(dpi[1])
-                except (TypeError, ValueError, IndexError):
-                    x_dpi = y_dpi = 96.0
-                x_dpi = x_dpi if x_dpi > 0 else 96.0
-                y_dpi = y_dpi if y_dpi > 0 else 96.0
-                excel_width = source_width * 96.0 / x_dpi
-                excel_height = source_height * 96.0 / y_dpi
-                return img_display_width / excel_width, img_display_height / excel_height
+            def save_figure_for_excel(figure, image_path):
+                """Render once at a fixed canvas size and return Excel scales.
+
+                ``bbox_inches='tight'`` performs an extra full draw and also
+                forces the PNG to be reopened to discover its cropped size.
+                The figures already call ``tight_layout()``, so retaining the
+                fixed canvas is both faster and visually identical to the UI.
+                """
+                export_dpi = 50
+                width_inches, height_inches = figure.get_size_inches()
+                figure.savefig(
+                    image_path,
+                    format='png',
+                    dpi=export_dpi,
+                    facecolor='white',
+                    edgecolor='none',
+                    transparent=False,
+                )
+                logical_width = max(float(width_inches) * 96.0, 1.0)
+                logical_height = max(float(height_inches) * 96.0, 1.0)
+                return (
+                    img_display_width / logical_width,
+                    img_display_height / logical_height,
+                )
 
             has_chart_figures = hasattr(self, 'chart_figures') and self.chart_figures
+            has_chart_plot_data = hasattr(self, 'chart_plot_data') and self.chart_plot_data
             
             # 🚀 加速優化 2：圖片快取字典，避免重複存檔 (Savefig) 拖慢速度
             generated_img_cache = {}
@@ -2136,30 +2225,59 @@ class ToolMatchingWidget(QtWidgets.QWidget):
                     group_name, chart_name = str(row_data["GroupName"]), str(row_data["ChartName"])
                     chart_key = (group_name, chart_name)
                     
-                    if has_chart_figures and chart_key in self.chart_figures:
-                        chart_data = self.chart_figures[chart_key]
-                        
-                        # 只有遇到「沒存過圖的 Chart」才執行耗時的 savefig
-                        if chart_key not in generated_img_cache:
-                            temp_scatter = os.path.join(temp_dir, f"spc_{group_name}_{chart_name}.png")
-                            temp_box = os.path.join(temp_dir, f"box_{group_name}_{chart_name}.png")
+                    # Use the UI detail plot for every Excel Tool row so alarm
+                    # and normal rows share identical Tool selection/order,
+                    # focus/reference shading, and Others grouping.
+                    is_alarm_row = bool(row_data["Need_matching"])
+                    focus_group = str(row_data["matching_group"])
+                    abnormal_type = str(row_data["AbnormalType"]) if is_alarm_row else ""
+                    image_cache_key = (chart_key, focus_group, abnormal_type)
+
+                    # Check the cache before rebuilding the focused Matplotlib
+                    # figures. Duplicate result rows should pay this cost once.
+                    if not has_chart_plot_data or chart_key not in self.chart_plot_data:
+                        image_cache_key = (chart_key, None, 'overview')
+
+                    if image_cache_key not in generated_img_cache:
+                        chart_data = None
+                        if has_chart_plot_data and chart_key in self.chart_plot_data:
+                            chart_data = self._create_boxplot_single(
+                                self.chart_plot_data[chart_key], group_name, chart_name,
+                                getattr(self, 'analysis_results', []), focus_group, abnormal_type,
+                                fast_export=True,
+                            )
+                        elif has_chart_figures and chart_key in self.chart_figures:
+                            chart_data = self.chart_figures[chart_key]
+
+                        if chart_data:
+                            safe_suffix = re.sub(
+                                r'[^A-Za-z0-9_.-]+', '_',
+                                f"{group_name}_{chart_name}_{focus_group or 'overview'}_{abnormal_type or 'normal'}",
+                            )
+                            temp_scatter = os.path.join(temp_dir, f"spc_{safe_suffix}.png")
+                            temp_box = os.path.join(temp_dir, f"box_{safe_suffix}.png")
                             
-                            if chart_data.get('scatter'):
-                                # 稍微降低 dpi (100 -> 80) 可進一步提升效能，對 Excel 縮圖不影響解析度
-                                chart_data['scatter'].savefig(temp_scatter, format='png', bbox_inches='tight', transparent=True, dpi=80)
-                            if chart_data.get('box'):
-                                chart_data['box'].savefig(temp_box, format='png', bbox_inches='tight', transparent=True, dpi=80)
-                                
-                            # 紀錄快取路徑
-                            generated_img_cache[chart_key] = (temp_scatter, temp_box)
-                        
-                        # 取出已經存好的圖片路徑，直接貼入 Excel
-                        spc_path, box_path = generated_img_cache[chart_key]
+                            scatter_scale = (
+                                save_figure_for_excel(chart_data['scatter'], temp_scatter)
+                                if chart_data.get('scatter') else None
+                            )
+                            box_scale = (
+                                save_figure_for_excel(chart_data['box'], temp_box)
+                                if chart_data.get('box') else None
+                            )
+                            generated_img_cache[image_cache_key] = (
+                                temp_scatter, temp_box, scatter_scale, box_scale,
+                            )
+                        else:
+                            generated_img_cache[image_cache_key] = None
+
+                    cached_images = generated_img_cache.get(image_cache_key)
+                    if cached_images:
+                        spc_path, box_path, scatter_scale, box_scale = cached_images
 
                         try:
-                            if os.path.exists(spc_path):
-                                with Image.open(spc_path) as source_image:
-                                    x_scale, y_scale = image_scale_for_excel(source_image)
+                            if scatter_scale and os.path.exists(spc_path):
+                                x_scale, y_scale = scatter_scale
                                 worksheet.insert_image(row_idx - 1, 0, spc_path, {
                                     'x_scale': x_scale,
                                     'y_scale': y_scale,
@@ -2171,9 +2289,8 @@ class ToolMatchingWidget(QtWidgets.QWidget):
                             worksheet.write(row_idx - 1, 0, "Error")
                         
                         try:
-                            if os.path.exists(box_path):
-                                with Image.open(box_path) as source_image:
-                                    x_scale, y_scale = image_scale_for_excel(source_image)
+                            if box_scale and os.path.exists(box_path):
+                                x_scale, y_scale = box_scale
                                 worksheet.insert_image(row_idx - 1, 1, box_path, {
                                     'x_scale': x_scale,
                                     'y_scale': y_scale,

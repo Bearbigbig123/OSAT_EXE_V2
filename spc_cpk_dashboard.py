@@ -12,6 +12,24 @@ import oob_module_NGK_nostatic as oob_module
 from analysis_selection import filter_chart_info_for_analysis, warn_if_no_analysis_selection
 
 SITE_COLUMN_PATTERN = re.compile(r"^site([1-9]\d*)$", re.IGNORECASE)
+PERIOD_MODE_EQUAL_THIRDS = "equal_thirds"
+PERIOD_MODE_WEEKLY = "weekly_7d"
+
+
+def analysis_group_sort_key(value):
+    """Keep numbered Sites in their measurement order."""
+    text = str(value)
+    match = SITE_COLUMN_PATTERN.fullmatch(text.strip())
+    return (0, int(match.group(1))) if match else (1, text)
+
+
+def fit_analysis_category_labels(ax, count):
+    """Leave room for every category, including twenty Sites on a small canvas."""
+    rotation = 90 if count > 12 else (45 if count > 5 else 0)
+    ax.tick_params(axis='x', labelrotation=rotation, labelsize=7 if count > 5 else 8)
+    for label in ax.get_xticklabels():
+        label.set_horizontalalignment('right' if rotation == 45 else 'center')
+    ax.figure.set_layout_engine('tight', pad=0.8)
 
 
 def get_site_columns(df: pd.DataFrame):
@@ -57,6 +75,92 @@ def prepare_cpk_data(raw_df: pd.DataFrame, data_mode: str = "point_val") -> pd.D
         normalized['point_time'] = pd.to_datetime(normalized['point_time'], errors='coerce')
         normalized = normalized.dropna(subset=['point_time'])
     return normalized
+
+
+def build_weekly_cpk_windows(point_times):
+    """Build three non-overlapping 7-calendar-day windows from the latest data date."""
+    parsed = pd.to_datetime(pd.Series(point_times), errors='coerce').dropna()
+    if parsed.empty:
+        return None
+
+    anchor_date = parsed.max().normalize()
+    current_end = anchor_date + pd.Timedelta(days=1)
+    current_start = anchor_date - pd.Timedelta(days=6)
+    l1_start = anchor_date - pd.Timedelta(days=13)
+    l2_start = anchor_date - pd.Timedelta(days=20)
+    return {
+        'anchor_date': anchor_date,
+        'current': (current_start, current_end),
+        'l1': (l1_start, current_start),
+        'l2': (l2_start, l1_start),
+        'display': (l2_start, current_end),
+    }
+
+
+def filter_half_open_time_window(frame: pd.DataFrame, start_time, end_time) -> pd.DataFrame:
+    """Return rows in [start_time, end_time), keeping weekly boundaries unambiguous."""
+    if frame is None or frame.empty or 'point_time' not in frame.columns:
+        return frame.iloc[0:0].copy() if frame is not None else pd.DataFrame()
+    times = pd.to_datetime(frame['point_time'], errors='coerce')
+    return frame.loc[(times >= start_time) & (times < end_time)].copy()
+
+
+def prepare_weekly_period_frames(raw_df: pd.DataFrame, data_mode: str):
+    """Normalize source data and return pooled Current/W-1/W-2 weekly frames."""
+    metric_df = prepare_cpk_data(raw_df, data_mode)
+    if metric_df.empty or 'point_time' not in metric_df.columns:
+        return None
+    metric_df = metric_df.copy()
+    metric_df['point_time'] = pd.to_datetime(metric_df['point_time'], errors='coerce')
+    metric_df = metric_df.dropna(subset=['point_time'])
+    windows = build_weekly_cpk_windows(metric_df['point_time'])
+    if metric_df.empty or windows is None:
+        return None
+    return {
+        'all': metric_df,
+        'current': filter_half_open_time_window(metric_df, *windows['current']),
+        'l1': filter_half_open_time_window(metric_df, *windows['l1']),
+        'l2': filter_half_open_time_window(metric_df, *windows['l2']),
+        'windows': windows,
+    }
+
+
+def calculate_cpk_degradation_rates(current_cpk, previous_cpk, older_cpk):
+    """Return the existing decline-only R1/R2 percentages."""
+    r1 = r2 = None
+    if (
+        current_cpk is not None
+        and previous_cpk is not None
+        and previous_cpk != 0
+        and current_cpk <= previous_cpk
+    ):
+        r1 = (1 - (current_cpk / previous_cpk)) * 100
+    if (
+        current_cpk is not None
+        and previous_cpk is not None
+        and older_cpk is not None
+        and older_cpk != 0
+        and current_cpk <= previous_cpk <= older_cpk
+    ):
+        r2 = (1 - (current_cpk / older_cpk)) * 100
+    return r1, r2
+
+
+def calculate_weekly_cpk_results(raw_df: pd.DataFrame, data_mode: str, chart_info):
+    result = {
+        'Cpk': None,
+        'Cpk_last_month': None,
+        'Cpk_last2_month': None,
+        'AnchorDate': None,
+    }
+    period_frames = prepare_weekly_period_frames(raw_df, data_mode)
+    if period_frames is None:
+        return result
+    result['Cpk'] = calculate_cpk(period_frames['current'], chart_info)['Cpk']
+    result['Cpk_last_month'] = calculate_cpk(period_frames['l1'], chart_info)['Cpk']
+    result['Cpk_last2_month'] = calculate_cpk(period_frames['l2'], chart_info)['Cpk']
+    result['AnchorDate'] = period_frames['windows']['anchor_date']
+    return result
 
 class SlidingToggleSwitch(QtWidgets.QAbstractButton):
     """iOS 風格滑動開關"""
@@ -235,6 +339,7 @@ class SPCCpkDashboard(QtWidgets.QWidget):
         self.axis_mode = 'index'  # 'index' (等距) 或 'time'
         self.settings_path = os.path.join(get_app_dir(), 'input', 'cpk_settings.json')
         self.data_mode = self._load_data_mode_setting()
+        self.period_mode = self._load_period_mode_setting()
         
         # 計算模式設定
         self.is_custom_mode = False  # False: 自動偵測, True: 自訂計算區間
@@ -260,11 +365,22 @@ class SPCCpkDashboard(QtWidgets.QWidget):
         except (OSError, ValueError, TypeError):
             return 'point_val'
 
+    def _load_period_mode_setting(self):
+        try:
+            with open(self.settings_path, 'r', encoding='utf-8') as settings_file:
+                value = json.load(settings_file).get('period_mode', PERIOD_MODE_EQUAL_THIRDS)
+                return value if value in {PERIOD_MODE_EQUAL_THIRDS, PERIOD_MODE_WEEKLY} else PERIOD_MODE_EQUAL_THIRDS
+        except (OSError, ValueError, TypeError):
+            return PERIOD_MODE_EQUAL_THIRDS
+
     def _save_data_mode_setting(self):
         try:
             os.makedirs(os.path.dirname(self.settings_path), exist_ok=True)
             with open(self.settings_path, 'w', encoding='utf-8') as settings_file:
-                json.dump({'data_mode': self.data_mode}, settings_file, indent=2)
+                json.dump({
+                    'data_mode': self.data_mode,
+                    'period_mode': self.period_mode,
+                }, settings_file, indent=2)
         except OSError as exc:
             print(f"[WARN] Unable to save Cpk settings: {exc}")
 
@@ -276,6 +392,30 @@ class SPCCpkDashboard(QtWidgets.QWidget):
         self._save_data_mode_setting()
         self._update_data_mode_status()
         self.update_cpk_labels()
+
+    def _on_period_mode_changed(self, index):
+        self.period_mode = self.period_mode_combo.itemData(index) or PERIOD_MODE_EQUAL_THIRDS
+        self._save_data_mode_setting()
+        self._update_period_mode_ui()
+        self.update_cpk_labels()
+
+    def _update_period_mode_ui(self):
+        if not hasattr(self, 'period_mode_combo') or not hasattr(self, 'settings_btn'):
+            return
+        from translations import tr
+        weekly = self.period_mode == PERIOD_MODE_WEEKLY
+        self.settings_btn.setEnabled(not weekly)
+        self.settings_btn.setToolTip(tr('weekly_settings_disabled') if weekly else '')
+        if not hasattr(self, 'metric_cards'):
+            return
+        if weekly:
+            self.metric_cards['cpk']['title_label'].setText(tr('weekly_current_cpk'))
+            self.metric_cards['l1']['title_label'].setText(tr('weekly_l1_cpk'))
+            self.metric_cards['l2']['title_label'].setText(tr('weekly_l2_cpk'))
+        else:
+            self.metric_cards['cpk']['title_label'].setText(tr('cpk'))
+            self.metric_cards['l1']['title_label'].setText(tr('l1_cpk'))
+            self.metric_cards['l2']['title_label'].setText(tr('l2_cpk'))
 
     def _update_data_mode_status(self):
         if not hasattr(self, 'data_mode_status'):
@@ -312,6 +452,13 @@ class SPCCpkDashboard(QtWidgets.QWidget):
         self.recalc_btn.setText("▶ " + tr('run_analysis'))
         self.export_excel_btn.setText("⬇ " + tr('download_cpk_detail'))
         self.lbl_chart.setText(tr('chart'))
+        self.period_mode_label.setText(tr('cpk_period'))
+        self.period_mode_combo.setItemText(
+            self.period_mode_combo.findData(PERIOD_MODE_EQUAL_THIRDS), tr('equal_thirds_period')
+        )
+        self.period_mode_combo.setItemText(
+            self.period_mode_combo.findData(PERIOD_MODE_WEEKLY), tr('weekly_7d_period')
+        )
         self.settings_btn.setText("⚙ " + tr('settings'))
         
         # 更新 metric cards 標題
@@ -322,6 +469,7 @@ class SPCCpkDashboard(QtWidgets.QWidget):
         self.metric_cards['r1']['title_label'].setText(tr('r1'))
         self.metric_cards['r2']['title_label'].setText(tr('r2'))
         self.metric_cards['kval']['title_label'].setText(tr('k'))
+        self._update_period_mode_ui()
         
         # 更新圖表標題和按鈕
         self.title_lbl.setText(tr('spc_chart'))
@@ -358,11 +506,19 @@ class SPCCpkDashboard(QtWidgets.QWidget):
         root.setContentsMargins(20, 16, 20, 16)
         root.setSpacing(14)
         # ===== Top Filter / Action Bar =====
-        top_bar = QtWidgets.QHBoxLayout()
-        top_bar.setSpacing(12)
+        top_bar = QtWidgets.QVBoxLayout()
+        top_bar.setSpacing(8)
+        selector_row = QtWidgets.QHBoxLayout()
+        selector_row.setSpacing(10)
+        action_row = QtWidgets.QHBoxLayout()
+        action_row.setSpacing(10)
         self.chart_combo = QtWidgets.QComboBox()
-        self.chart_combo.setMinimumWidth(280)
+        self.chart_combo.setMinimumWidth(320)
         self.chart_combo.setFixedHeight(34)
+        self.chart_combo.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding,
+            QtWidgets.QSizePolicy.Policy.Fixed,
+        )
         # 只保留執行分析按鈕，並重新設計
         self.recalc_btn = QtWidgets.QPushButton("▶ " + tr('run_analysis'))
         self.recalc_btn.setFixedHeight(40)
@@ -427,7 +583,18 @@ class SPCCpkDashboard(QtWidgets.QWidget):
         self.data_mode_combo.setMinimumWidth(120)
         self.data_mode_combo.setToolTip('Point Value uses point_val. By Site pools site1...siteN for Cpk.')
         self.data_mode_status = QtWidgets.QLabel()
-        self.data_mode_status.setMinimumWidth(150)
+        self.data_mode_status.setMinimumWidth(170)
+        self.data_mode_status.setMaximumWidth(220)
+
+        self.period_mode_label = QtWidgets.QLabel(tr('cpk_period'))
+        self.period_mode_label.setObjectName('plainLabel')
+        self.period_mode_combo = QtWidgets.QComboBox()
+        self.period_mode_combo.addItem(tr('equal_thirds_period'), PERIOD_MODE_EQUAL_THIRDS)
+        self.period_mode_combo.addItem(tr('weekly_7d_period'), PERIOD_MODE_WEEKLY)
+        selected_period = self.period_mode_combo.findData(self.period_mode)
+        self.period_mode_combo.setCurrentIndex(max(0, selected_period))
+        self.period_mode_combo.setFixedHeight(34)
+        self.period_mode_combo.setMinimumWidth(145)
         
         # 新增設定按鈕
         self.settings_btn = QtWidgets.QPushButton("⚙ " + tr('settings'))
@@ -451,15 +618,21 @@ class SPCCpkDashboard(QtWidgets.QWidget):
             }
         """)
         
-        top_bar.addWidget(self.lbl_chart)
-        top_bar.addWidget(self.chart_combo)
-        top_bar.addWidget(self.data_mode_label)
-        top_bar.addWidget(self.data_mode_combo)
-        top_bar.addWidget(self.data_mode_status)
-        top_bar.addWidget(self.settings_btn)
-        top_bar.addWidget(self.recalc_btn)
-        top_bar.addWidget(self.export_excel_btn)
-        top_bar.addStretch(1)
+        selector_row.addWidget(self.lbl_chart)
+        selector_row.addWidget(self.chart_combo, 1)
+        selector_row.addWidget(self.data_mode_label)
+        selector_row.addWidget(self.data_mode_combo)
+        selector_row.addWidget(self.data_mode_status)
+
+        action_row.addWidget(self.period_mode_label)
+        action_row.addWidget(self.period_mode_combo)
+        action_row.addStretch(1)
+        action_row.addWidget(self.settings_btn)
+        action_row.addWidget(self.recalc_btn)
+        action_row.addWidget(self.export_excel_btn)
+
+        top_bar.addLayout(selector_row)
+        top_bar.addLayout(action_row)
         root.addLayout(top_bar)
         # ===== Metric Cards Row =====
         self.metric_cards = {}
@@ -601,11 +774,13 @@ class SPCCpkDashboard(QtWidgets.QWidget):
         self.recalc_btn.clicked.connect(self.recalculate)
         self.chart_combo.currentIndexChanged.connect(self.update_cpk_labels)
         self.data_mode_combo.currentIndexChanged.connect(self._on_data_mode_changed)
+        self.period_mode_combo.currentIndexChanged.connect(self._on_period_mode_changed)
         self.settings_btn.clicked.connect(self.open_settings_dialog)
         self.export_excel_btn.clicked.connect(self.export_chart_info_excel)
         self.prev_chart_btn.clicked.connect(self.prev_chart)
         self.next_chart_btn.clicked.connect(self.next_chart)
         self._update_data_mode_status()
+        self._update_period_mode_ui()
         self.apply_theme()
     def export_chart_info_excel(self):
         # 匯出所有 chart 的 group_name@chart_name@characteristics 及 Cpk 指標到 Excel，並加上 debug log
@@ -663,6 +838,7 @@ class SPCCpkDashboard(QtWidgets.QWidget):
             custom_cpk = None
             r1 = None
             r2 = None
+            anchor_date = None
             mean_month = sigma_month = mean_last_month = sigma_last_month = mean_last2_month = sigma_last2_month = mean_all = sigma_all = None
             
             # 使用當前模式計算 Cpk（與 UI 一致）
@@ -675,20 +851,14 @@ class SPCCpkDashboard(QtWidgets.QWidget):
                 cpk = cpk_res.get('Cpk')
                 cpk_last_month = cpk_res.get('Cpk_last_month')
                 cpk_last2_month = cpk_res.get('Cpk_last2_month')
+                anchor_date = cpk_res.get('AnchorDate')
                 if raw_df is not None:
                     export_metric_df = self._prepare_cpk_dataframe(raw_df)
                     custom_cpk = calculate_cpk(export_metric_df, chart_info)['Cpk'] if not export_metric_df.empty else None
                 # 只有當所有 Cpk 值都有效時才計算衰退率
-                if cpk is not None and cpk_last_month is not None and cpk_last_month != 0 and cpk <= cpk_last_month:
-                    r1 = (1 - (cpk / cpk_last_month)) * 100
-                if cpk is not None and cpk_last_month is not None and cpk_last2_month is not None and cpk_last2_month != 0 and cpk <= cpk_last_month <= cpk_last2_month:
-                    r2 = (1 - (cpk / cpk_last2_month)) * 100
-                
-                # 若任何 Cpk 為 None，對應的 R 也應為 None
-                if cpk is None or cpk_last_month is None:
-                    r1 = None
-                if cpk is None or cpk_last_month is None or cpk_last2_month is None:
-                    r2 = None
+                r1, r2 = calculate_cpk_degradation_rates(
+                    cpk, cpk_last_month, cpk_last2_month,
+                )
                 # 計算四個區間的 mean, sigma 並印出
                 def print_mean_sigma(df, label, group_name, chart_name):
                     if df is not None and not df.empty:
@@ -724,6 +894,16 @@ class SPCCpkDashboard(QtWidgets.QWidget):
                     df_month = raw_df_local[(raw_df_local['point_time'] >= curr_start) & (raw_df_local['point_time'] <= curr_end)]
                     df_last_month = raw_df_local[(raw_df_local['point_time'] >= l1_start) & (raw_df_local['point_time'] < l1_end)]
                     df_last2_month = raw_df_local[(raw_df_local['point_time'] >= l2_start) & (raw_df_local['point_time'] < l2_end)]
+
+                    if self.period_mode == PERIOD_MODE_WEEKLY:
+                        period_frames = self._weekly_period_frames(raw_df)
+                        if period_frames is None:
+                            df_month = df_last_month = df_last2_month = raw_df_local.iloc[0:0]
+                        else:
+                            df_all = period_frames['all']
+                            df_month = period_frames['current']
+                            df_last_month = period_frames['l1']
+                            df_last2_month = period_frames['l2']
                     
                     mean_month = df_month['point_val'].mean() if not df_month.empty else None
                     sigma_month = df_month['point_val'].std() if not df_month.empty else None
@@ -745,7 +925,11 @@ class SPCCpkDashboard(QtWidgets.QWidget):
                 if target is not None and usl is not None and lsl is not None:
                     mean_val = None
                     plot_df = self._prepare_cpk_dataframe(self.raw_charts_dict.get(key))
-                    if plot_df is not None and not plot_df.empty:
+                    if self.period_mode == PERIOD_MODE_WEEKLY:
+                        period_frames = self._weekly_period_frames(self.raw_charts_dict.get(key))
+                        if period_frames is not None and not period_frames['current'].empty:
+                            mean_val = period_frames['current']['point_val'].mean()
+                    elif plot_df is not None and not plot_df.empty:
                         mean_val = plot_df['point_val'].mean()
                     # 檢查 USL-LSL 是否過小（接近0）
                     if abs(usl - lsl) < epsilon:
@@ -768,6 +952,7 @@ class SPCCpkDashboard(QtWidgets.QWidget):
             ax.set_xlabel("")
             ax.set_ylabel("")
             plot_df = self._prepare_cpk_dataframe(self.raw_charts_dict.get(key))
+            analysis_export_df = plot_df
             if plot_df is None or plot_df.empty:
                 ax.text(0.5, 0.5, tr('no_data'), ha='center', va='center', transform=ax.transAxes)
             else:
@@ -777,8 +962,15 @@ class SPCCpkDashboard(QtWidgets.QWidget):
                     try:
                         plot_df2['point_time'] = pd.to_datetime(plot_df2['point_time'])
                         plot_df2 = plot_df2.sort_values('point_time').reset_index(drop=True)
+                        if self.period_mode == PERIOD_MODE_WEEKLY:
+                            weekly_windows = build_weekly_cpk_windows(plot_df2['point_time'])
+                            if weekly_windows is not None:
+                                plot_df2 = filter_half_open_time_window(
+                                    plot_df2, *weekly_windows['display']
+                                ).reset_index(drop=True)
                     except Exception:
                         pass
+                analysis_export_df = plot_df2
                 y = plot_df2['point_val'].values
                 # x軸等距模式（與UI一致）
                 if self.data_mode == 'by_site' and 'point_time' in plot_df2.columns:
@@ -803,12 +995,20 @@ class SPCCpkDashboard(QtWidgets.QWidget):
                         t_start, t_end = times.min(), times.max()
                         
                         # 根據模式定義時間界線
-                        if self.is_custom_mode:
+                        if self.period_mode == PERIOD_MODE_WEEKLY:
+                            weekly_windows = build_weekly_cpk_windows(plot_df2['point_time'])
+                            if weekly_windows is None:
+                                raise ValueError("Weekly mode requires valid point_time data")
+                            start_dt, end_dt = weekly_windows['display']
+                            export_window_labels = ('W-2', 'W-1', 'Current')
+                        elif self.is_custom_mode:
                             end_dt = pd.to_datetime(self.custom_end_date.toPyDate()) + pd.Timedelta(days=1) - pd.Timedelta(milliseconds=1)
                             start_dt = pd.to_datetime(self.custom_start_date.toPyDate())
+                            export_window_labels = ('L2', 'L1', 'L0')
                         else:
                             end_dt = pd.Timestamp(t_end)
                             start_dt = end_dt - pd.DateOffset(months=3)
+                            export_window_labels = ('L2', 'L1', 'L0')
 
                         # 1. 算出各時間界線對應的「浮點數索引」位置
                         def get_x_pos(target_t):
@@ -832,9 +1032,9 @@ class SPCCpkDashboard(QtWidgets.QWidget):
                         p3 = x_max 
 
                         draw_windows = [
-                            (p2, p3, 'L0', '#fee2e2'),
-                            (p1, p2, 'L1', '#fef9c3'),
-                            (p0, p1, 'L2', '#ede9fe'),
+                            (p2, p3, export_window_labels[2], '#fee2e2'),
+                            (p1, p2, export_window_labels[1], '#fef9c3'),
+                            (p0, p1, export_window_labels[0], '#ede9fe'),
                         ]
 
                         text_trans = mtransforms.blended_transform_factory(ax.transData, ax.transAxes)
@@ -872,7 +1072,6 @@ class SPCCpkDashboard(QtWidgets.QWidget):
                     if key_t in chart_info and pd.notna(chart_info[key_t]):
                         target = chart_info[key_t]
                         break
-                import numpy as np
                 # mean_val = float(np.mean(y)) if len(y) else None
                 # 超規點
                 if usl is not None:
@@ -936,18 +1135,17 @@ class SPCCpkDashboard(QtWidgets.QWidget):
             # 生成子圖 1: Tool Variation Comparison
             tmp_img_sub2 = tempfile.NamedTemporaryFile(suffix='.png', delete=False)
             tmp_img_sub2.close()
-            self._generate_tool_comparison_chart(plot_df, tmp_img_sub2.name)
+            self._generate_tool_comparison_chart(analysis_export_df, tmp_img_sub2.name)
             chart_images.append(tmp_img_sub2.name)
             
-            # 生成子圖 2: Normal Probability Plot  
+            # 生成子圖 2: By Tool/Site Boxplot
             tmp_img_sub3 = tempfile.NamedTemporaryFile(suffix='.png', delete=False)
             tmp_img_sub3.close()
-            self._generate_qq_plot_chart(plot_df, tmp_img_sub3.name)
+            self._generate_by_tool_boxplot_chart(analysis_export_df, tmp_img_sub3.name)
             chart_images.append(tmp_img_sub3.name)
             
             # 釋放記憶體：清除並關閉圖形對象
             fig.clear()
-            import matplotlib.pyplot as plt
             plt.close(fig)
             del fig, ax
             rows.append({
@@ -956,13 +1154,15 @@ class SPCCpkDashboard(QtWidgets.QWidget):
                 'SubChart2': '',  # 子圖2佔位
                 'ChartKey': f"{group_name}@{chart_name}@{characteristics}",
                 'DataMode': 'By Site' if self.data_mode == 'by_site' else 'Point Value',
+                'PeriodMode': 'Weekly 7 Days' if self.period_mode == PERIOD_MODE_WEEKLY else 'Equal Thirds',
+                'AnchorDate': anchor_date.date().isoformat() if isinstance(anchor_date, pd.Timestamp) else None,
                 'GroupName': group_name,
                 'ChartName': chart_name,
                 'Characteristics': characteristics,
                 'USL': usl,
                 'LSL': lsl,
                 'Target': target,
-                'K': kval,
+                'K(%)': kval,
                 'Cpk_Current': cpk,
                 'Cpk_L1': cpk_last_month,
                 'Cpk_L2': cpk_last2_month,
@@ -1002,6 +1202,11 @@ class SPCCpkDashboard(QtWidgets.QWidget):
                 # 標題粗體
                 bold = workbook.add_format({'bold': True, 'align': 'center', 'valign': 'vcenter'})
                 cell_format = workbook.add_format({'align': 'center', 'valign': 'vcenter'})
+                percentage_format = workbook.add_format({
+                    'align': 'center',
+                    'valign': 'vcenter',
+                    'num_format': '0.0%',
+                })
                 for col_idx, col_name in enumerate(columns):
                     worksheet.write(0, col_idx, col_name, bold)
                 
@@ -1095,7 +1300,20 @@ class SPCCpkDashboard(QtWidgets.QWidget):
                         elif isinstance(val, float):
                             if math.isnan(val) or math.isinf(val):
                                 val = 'N/A'
-                        worksheet.write(row_idx+1, col_idx, val, cell_format)
+                        if col_name in {'K(%)', 'R1(%)', 'R2(%)'}:
+                            if isinstance(val, (int, float, np.number)):
+                                excel_value = float(val)
+                                if col_name in {'R1(%)', 'R2(%)'}:
+                                    excel_value /= 100.0
+                                worksheet.write_number(
+                                    row_idx + 1, col_idx, excel_value, percentage_format,
+                                )
+                            else:
+                                worksheet.write(
+                                    row_idx + 1, col_idx, val, percentage_format,
+                                )
+                        else:
+                            worksheet.write(row_idx+1, col_idx, val, cell_format)
                 workbook.close()
                 QtWidgets.QMessageBox.information(self, tr('export_successful'), f"{tr('export_successful_msg')} {path}")
             except Exception as e:
@@ -1135,7 +1353,7 @@ class SPCCpkDashboard(QtWidgets.QWidget):
             df_plot = df_plot[pd.notna(df_plot[tool_col])].copy()
             
             if not df_plot.empty:
-                tools = sorted(df_plot[tool_col].unique())
+                tools = sorted(df_plot[tool_col].unique(), key=analysis_group_sort_key)
                 color_cycle = ['#2563eb', '#dc2626', '#16a34a', '#f59e0b', '#7c3aed', '#0891b2']
                 tool_colors = {t: color_cycle[i % len(color_cycle)] for i, t in enumerate(tools)}
                 
@@ -1171,9 +1389,8 @@ class SPCCpkDashboard(QtWidgets.QWidget):
         fig.savefig(output_path)
         plt.close(fig)
 
-    def _generate_qq_plot_chart(self, df, output_path):
-        """生成 Normal Probability Plot 子圖並儲存"""
-        import scipy.stats as stats
+    def _generate_by_tool_boxplot_chart(self, df, output_path):
+        """Generate the export version of the By Tool/Site boxplot."""
         from matplotlib.figure import Figure
         import matplotlib.pyplot as plt
         
@@ -1187,7 +1404,8 @@ class SPCCpkDashboard(QtWidgets.QWidget):
             return
         
         # 自動偵測 Tool 欄位
-        tool_col = next((c for c in ['site', 'Matching', 'ByTool', 'tool_id', 'Tool', '機台'] if c in df.columns), None)
+        tool_col = next((c for c in ['Matching', 'ByTool', 'tool_id', 'Tool', '機台', 'site'] if c in df.columns), None)
+        category_name = 'Site' if tool_col == 'site' else 'Tool'
         
         if tool_col:
             df_plot = df.copy()
@@ -1196,25 +1414,31 @@ class SPCCpkDashboard(QtWidgets.QWidget):
             df_plot = df_plot[pd.notna(df_plot[tool_col])].copy()
             
             if not df_plot.empty:
-                tools = sorted(df_plot[tool_col].unique())
+                tools = sorted(df_plot[tool_col].unique(), key=analysis_group_sort_key)
                 color_cycle = ['#2563eb', '#dc2626', '#16a34a', '#f59e0b', '#7c3aed', '#0891b2']
-                tool_colors = {t: color_cycle[i % len(color_cycle)] for i, t in enumerate(tools)}
-                
-                ax.set_title("Normal Probability Plot", fontsize=10, fontweight='bold', pad=10)
-                ax.set_xlabel("Theoretical Quantiles (σ)", fontsize=8)
-                ax.set_ylabel("Sample Quantiles (Value)", fontsize=8)
-                
-                for t in tools:
-                    tool_data = df_plot[df_plot[tool_col] == t]['point_val']
-                    if len(tool_data) > 3:
-                        (osm, osr), (slope, intercept, r) = stats.probplot(tool_data, dist="norm")
-                        ax.scatter(osm, osr, color=tool_colors[t], s=15, alpha=0.8, label=t, edgecolors='none')
-                        ax.plot(osm, slope*osm + intercept, color=tool_colors[t], alpha=0.8, linewidth=1)
-                
-                ax.set_xticks([-3, -2, -1, 0, 1, 2, 3])
-                ax.grid(True, linestyle=':', alpha=0.8)
-                ax.tick_params(labelsize=8)
-                ax.legend(fontsize=7, loc='upper left', frameon=True, ncol=4, framealpha=0.9, edgecolor='#d1d5db')
+                data_to_plot = [df_plot[df_plot[tool_col] == tool]['point_val'].values for tool in tools]
+                boxplot = ax.boxplot(
+                    data_to_plot,
+                    labels=[str(tool) for tool in tools],
+                    patch_artist=True,
+                    widths=0.58,
+                    showfliers=True,
+                    showmeans=True,
+                    medianprops={'color': 'white', 'linewidth': 1.6},
+                    meanprops={
+                        'marker': 'D', 'markerfacecolor': '#111827',
+                        'markeredgecolor': 'white', 'markersize': 4,
+                    },
+                    flierprops={
+                        'marker': 'o', 'markerfacecolor': '#ef4444',
+                        'markeredgecolor': 'none', 'markersize': 3, 'alpha': 0.55,
+                    },
+                )
+                for index, box in enumerate(boxplot['boxes']):
+                    box.set(facecolor=color_cycle[index % len(color_cycle)], alpha=0.72)
+                ax.set_title(f"By {category_name} Boxplot", fontsize=10, fontweight='bold', pad=10)
+                ax.grid(True, axis='y', linestyle=':', alpha=0.5)
+                fit_analysis_category_labels(ax, len(tools))
             else:
                 ax.text(0.5, 0.5, "No Tool Info", ha='center', va='center')
         else:
@@ -1410,6 +1634,12 @@ class SPCCpkDashboard(QtWidgets.QWidget):
         self._update_current_chart_dynamic(chart_info)
 
     # === Cpk 動態計算 - 重構支持兩種模式 ===
+    def _weekly_period_frames(self, raw_df: pd.DataFrame):
+        return prepare_weekly_period_frames(raw_df, self.data_mode)
+
+    def _compute_cpk_weekly_windows(self, raw_df: pd.DataFrame, chart_info: pd.Series):
+        return calculate_weekly_cpk_results(raw_df, self.data_mode, chart_info)
+
     def _compute_cpk_equal_duration_windows(self, raw_df: pd.DataFrame, chart_info: pd.Series, start_time: pd.Timestamp, end_time: pd.Timestamp):
         """根據指定區間，將其平分為三段：L2, L1, Current"""
         result = {'Cpk': None, 'Cpk_last_month': None, 'Cpk_last2_month': None}
@@ -1456,6 +1686,9 @@ class SPCCpkDashboard(QtWidgets.QWidget):
         
         if raw_df is None or raw_df.empty:
             return {'Cpk': None, 'Cpk_last_month': None, 'Cpk_last2_month': None}
+
+        if self.period_mode == PERIOD_MODE_WEEKLY:
+            return self._compute_cpk_weekly_windows(raw_df, chart_info)
         
         if 'point_time' not in raw_df.columns:
             cpk_df = self._prepare_cpk_dataframe(raw_df)
@@ -1522,7 +1755,11 @@ class SPCCpkDashboard(QtWidgets.QWidget):
             metric_df = self._prepare_cpk_dataframe(raw_df)
             if raw_df is not None and not raw_df.empty:
                 # 根據模式決定使用哪段數據的 mean
-                if self.is_custom_mode:
+                if self.period_mode == PERIOD_MODE_WEEKLY:
+                    period_frames = self._weekly_period_frames(raw_df)
+                    if period_frames is not None and not period_frames['current'].empty:
+                        mean_val = period_frames['current']['point_val'].mean()
+                elif self.is_custom_mode:
                     # 自訂模式：使用指定區間的數據
                     start_time = pd.to_datetime(self.custom_start_date.toPyDate())
                     end_time = pd.to_datetime(self.custom_end_date.toPyDate()) + pd.Timedelta(days=1) - pd.Timedelta(milliseconds=1)
@@ -1569,17 +1806,7 @@ class SPCCpkDashboard(QtWidgets.QWidget):
         l1 = cpk_res.get('Cpk_last_month')
         l2 = cpk_res.get('Cpk_last2_month')
         
-        r1 = r2 = None
-        if cpk is not None and l1 is not None and l1 != 0 and cpk <= l1:
-            r1 = (1 - (cpk / l1)) * 100
-        if cpk is not None and l1 is not None and l2 is not None and l2 != 0 and cpk <= l1 <= l2:
-            r2 = (1 - (cpk / l2)) * 100
-        
-        # 若任何 Cpk 為 None，對應的 R 也應為 None
-        if cpk is None or l1 is None:
-            r1 = None
-        if cpk is None or l1 is None or l2 is None:
-            r2 = None
+        r1, r2 = calculate_cpk_degradation_rates(cpk, l1, l2)
         
         set_card('r1', r1, is_percent=True)
         set_card('r2', r2, is_percent=True)
@@ -1634,7 +1861,13 @@ class SPCCpkDashboard(QtWidgets.QWidget):
                     plot_df = plot_df.sort_values('point_time').reset_index(drop=True)
                     
                     # 同步指標計算區間：若為自動模式，只顯示最近 3 個月的數據
-                    if not self.is_custom_mode and not plot_df.empty:
+                    if self.period_mode == PERIOD_MODE_WEEKLY and not plot_df.empty:
+                        weekly_windows = build_weekly_cpk_windows(plot_df['point_time'])
+                        if weekly_windows is not None:
+                            plot_df = filter_half_open_time_window(
+                                plot_df, *weekly_windows['display']
+                            ).reset_index(drop=True)
+                    elif not self.is_custom_mode and not plot_df.empty:
                         latest = plot_df['point_time'].max()
                         three_months_ago = latest - pd.DateOffset(months=3)
                         plot_df = plot_df[plot_df['point_time'] >= three_months_ago].reset_index(drop=True)
@@ -1686,12 +1919,20 @@ class SPCCpkDashboard(QtWidgets.QWidget):
                     t_start, t_end = times.min(), times.max()
                     
                     # 根據模式定義時間界線
-                    if self.is_custom_mode:
+                    if self.period_mode == PERIOD_MODE_WEEKLY:
+                        weekly_windows = build_weekly_cpk_windows(plot_df['point_time'])
+                        if weekly_windows is None:
+                            raise ValueError("Weekly mode requires valid point_time data")
+                        start_dt, end_dt = weekly_windows['display']
+                        window_labels = ('W-2', 'W-1', 'Current')
+                    elif self.is_custom_mode:
                         end_dt = pd.to_datetime(self.custom_end_date.toPyDate()) + pd.Timedelta(days=1) - pd.Timedelta(milliseconds=1)
                         start_dt = pd.to_datetime(self.custom_start_date.toPyDate())
+                        window_labels = ('L2', 'L1', 'Current')
                     else:
                         end_dt = pd.Timestamp(t_end)
                         start_dt = end_dt - pd.DateOffset(months=3)
+                        window_labels = ('L2', 'L1', 'Current')
 
                     # 1. 算出各時間界線對應的「浮點數索引」位置
                     def get_x_pos(target_t):
@@ -1732,9 +1973,9 @@ class SPCCpkDashboard(QtWidgets.QWidget):
                     p3 = x_max 
 
                     draw_windows = [
-                        (p2, p3, 'Current', '#fee2e2'),
-                        (p1, p2, 'L1', '#fef9c3'),
-                        (p0, p1, 'L2', '#ede9fe'),
+                        (p2, p3, window_labels[2], '#fee2e2'),
+                        (p1, p2, window_labels[1], '#fef9c3'),
+                        (p0, p1, window_labels[0], '#ede9fe'),
                     ]
 
                     text_trans = mtransforms.blended_transform_factory(ax.transData, ax.transAxes)
@@ -1900,13 +2141,27 @@ class SPCCpkDashboard(QtWidgets.QWidget):
 
         if 'point_time' in plot_df.columns:
             plot_df = plot_df.sort_values(['point_time', 'site']).reset_index(drop=True)
-            if self.is_custom_mode:
+            if self.period_mode == PERIOD_MODE_WEEKLY:
+                weekly_windows = build_weekly_cpk_windows(plot_df['point_time'])
+                if weekly_windows is None:
+                    start_time = end_time = None
+                else:
+                    start_time, end_time = weekly_windows['display']
+                window_styles = [('W-2', '#ede9fe'), ('W-1', '#fef9c3'), ('Current', '#fee2e2')]
+            elif self.is_custom_mode:
                 start_time = pd.to_datetime(self.custom_start_date.toPyDate())
                 end_time = pd.to_datetime(self.custom_end_date.toPyDate()) + pd.Timedelta(days=1) - pd.Timedelta(milliseconds=1)
+                window_styles = [('L2', '#ede9fe'), ('L1', '#fef9c3'), ('Current', '#fee2e2')]
             else:
                 end_time = plot_df['point_time'].max()
                 start_time = end_time - pd.DateOffset(months=3)
-            plot_df = plot_df[(plot_df['point_time'] >= start_time) & (plot_df['point_time'] <= end_time)].copy()
+                window_styles = [('L2', '#ede9fe'), ('L1', '#fef9c3'), ('Current', '#fee2e2')]
+            if start_time is None or end_time is None:
+                plot_df = plot_df.iloc[0:0].copy()
+            elif self.period_mode == PERIOD_MODE_WEEKLY:
+                plot_df = filter_half_open_time_window(plot_df, start_time, end_time)
+            else:
+                plot_df = plot_df[(plot_df['point_time'] >= start_time) & (plot_df['point_time'] <= end_time)].copy()
 
         if plot_df.empty:
             ax.text(0.5, 0.5, tr('no_data'), ha='center', va='center', transform=ax.transAxes)
@@ -1928,7 +2183,6 @@ class SPCCpkDashboard(QtWidgets.QWidget):
             if total_range.total_seconds() > 0:
                 segment = total_range / 3
                 boundaries = [start_time, end_time - 2 * segment, end_time - segment, end_time]
-                window_styles = [('L2', '#ede9fe'), ('L1', '#fef9c3'), ('Current', '#fee2e2')]
                 if use_time_axis:
                     span_boundaries = boundaries
                 else:
@@ -2026,7 +2280,6 @@ class SPCCpkDashboard(QtWidgets.QWidget):
         """
         優化版：下方兩張小圖獨立 Scale，不再受大圖的 USL/LSL 限制而縮小
         """
-        import scipy.stats as stats
         import pandas as pd
         import numpy as np
         
@@ -2046,7 +2299,7 @@ class SPCCpkDashboard(QtWidgets.QWidget):
             df_plot = df_plot[pd.notna(df_plot[tool_col])].copy()
             
             if not df_plot.empty:
-                tools = sorted(df_plot[tool_col].unique())
+                tools = sorted(df_plot[tool_col].unique(), key=analysis_group_sort_key)
                 tool_colors = {t: colors[i % len(colors)] for i, t in enumerate(tools)}
 
                 # --- 核心邏輯：計算這兩張圖專用的 Y 軸範圍 ---
@@ -2078,26 +2331,45 @@ class SPCCpkDashboard(QtWidgets.QWidget):
 
                 ax2.set_ylim(analysis_ylim)
                 ax2.grid(True, axis='y', linestyle=':', alpha=0.4)
+                fit_analysis_category_labels(ax2, len(tools))
 
-                # --- 圖 3: Normal Probability Plot (重點修正 n<4 判斷) ---
+                # --- 圖 3: By Tool/Site Boxplot ---
+                summary_group_col = next(
+                    (column for column in ['Matching', 'ByTool', 'tool_id', 'Tool', '機台', 'site']
+                     if column in df_plot.columns and df_plot[column].notna().any()),
+                    tool_col,
+                )
+                summary_category = 'Site' if summary_group_col == 'site' else 'Tool'
+                summary_df = df_plot[pd.notna(df_plot[summary_group_col])].copy()
+                summary_groups = sorted(summary_df[summary_group_col].unique(), key=analysis_group_sort_key)
+                summary_data = [
+                    summary_df[summary_df[summary_group_col] == group]['point_val'].values
+                    for group in summary_groups
+                ]
                 ax3 = self.fig_sub3.add_subplot(111)
-                ax3.set_title("Normal Probability Plot", fontsize=10, fontweight='bold', pad=10)
-                
-                has_valid_qq = False
-                for i, t in enumerate(tools):
-                    tool_data = df_plot[df_plot[tool_col] == t]['point_val']
-                    # 統計學門檻：n < 4 畫圖無意義，跳過
-                    if len(tool_data) >= 4:
-                        (osm, osr), (slope, intercept, r) = stats.probplot(tool_data, dist="norm")
-                        ax3.scatter(osm, osr, color=tool_colors[t], s=15, alpha=0.8, label=str(t))
-                        ax3.plot(osm, slope*osm + intercept, color=tool_colors[t], alpha=0.5, linewidth=1)
-                        has_valid_qq = True
-
-                ax3.set_ylim(analysis_ylim)  # 與 Boxplot 共用當前資料的 Scale
-                if has_valid_qq:
-                    ax3.legend(fontsize=7, loc='upper left', ncol=2, frameon=True)
-                
-                ax3.grid(True, linestyle=':', alpha=0.4)
+                ax3.set_title(f"By {summary_category} Boxplot", fontsize=10, fontweight='bold', pad=10)
+                summary_box = ax3.boxplot(
+                    summary_data,
+                    labels=[str(group) for group in summary_groups],
+                    patch_artist=True,
+                    widths=0.58,
+                    showfliers=True,
+                    showmeans=True,
+                    medianprops={'color': 'white', 'linewidth': 1.6},
+                    meanprops={
+                        'marker': 'D', 'markerfacecolor': '#111827',
+                        'markeredgecolor': 'white', 'markersize': 4,
+                    },
+                    flierprops={
+                        'marker': 'o', 'markerfacecolor': '#ef4444',
+                        'markeredgecolor': 'none', 'markersize': 3, 'alpha': 0.55,
+                    },
+                )
+                for i, box in enumerate(summary_box['boxes']):
+                    box.set(facecolor=colors[i % len(colors)], alpha=0.72)
+                ax3.set_ylim(analysis_ylim)
+                ax3.grid(True, axis='y', linestyle=':', alpha=0.4)
+                fit_analysis_category_labels(ax3, len(summary_groups))
             
             # 調整下方邊距確保 Label 不會被擋住
             self.fig_sub2.subplots_adjust(left=0.18, bottom=0.25, right=0.95, top=0.85)
@@ -2114,7 +2386,7 @@ class SPCCpkDashboard(QtWidgets.QWidget):
             ax2.set_yticks([])
             
             ax3 = self.fig_sub3.add_subplot(111)
-            ax3.set_title("Normal Probability Plot", fontsize=10, fontweight='bold', pad=10)
+            ax3.set_title(f"By {category_name} Boxplot", fontsize=10, fontweight='bold', pad=10)
             ax3.text(0.5, 0.5, f"No {category_name} Info", ha='center', va='center', transform=ax3.transAxes, fontsize=12)
             ax3.set_xticks([])
             ax3.set_yticks([])
